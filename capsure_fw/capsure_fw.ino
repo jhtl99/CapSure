@@ -135,8 +135,8 @@
                                        // recorder 1 + download workers 4 + indexing/thumb/ack/sum 2-3
 
 #define TARGET_FPS    24               // design choice; the sensor free-runs at ~60 at VGA
-#define CAM_VFLIP     1                // camera is mounted upside down
-#define CAM_HMIRROR   0                // 0: frames were mirrored with 1 (text read backwards)
+#define CAM_VFLIP     0                // OV5640 module (12/3): 1 came out upside down. OV3660 needed 1.
+#define CAM_HMIRROR   0                // 1 if text reads backwards. Both can be toggled live on /live.
 // Recording resolution. OV3660 on our board (max 2048x1536). 1280x720 JPEGs
 // are ~3x the size of 640x480 ones (~1.7 MB/s at 24 fps): fine for the SD
 // card, slower to transfer. Keep CLIP_W/CLIP_H in step with CAM_FRAMESIZE.
@@ -195,6 +195,7 @@ volatile bool detEnabled = true;          // 'd' on serial toggles it
 volatile bool sensorColor = SENSOR_COLOR;
 int camBrightness = CAM_BRIGHTNESS, camContrast = CAM_CONTRAST, camSaturation = CAM_SATURATION, camAe = CAM_AE_LEVEL;
 int camGainX = CAM_GAIN_X;
+int camVflip = CAM_VFLIP, camHmirror = CAM_HMIRROR;
 // frame-rate settings (see CAM_PLL_MUL above) and what they achieve
 int camXclkMhz = CAM_XCLK_HZ / 1000000, camPllMul = CAM_PLL_MUL, camPclkDiv = CAM_PCLK_DIV;
 int camHts = CAM_HTS;
@@ -1429,10 +1430,13 @@ static esp_err_t hCamera(httpd_req_t *req) {
   }
   if ((v = queryInt(req, "sensor", NONE)) != NONE) { sensorColor = v != 0; changed = true; }
   if (changed) applyCameraTuning();
-  char b[260];
+  sensor_t *cs = esp_camera_sensor_get();
+  if ((v = queryInt(req, "vflip", NONE)) != NONE && cs) { camVflip = v != 0; cs->set_vflip(cs, camVflip); }
+  if ((v = queryInt(req, "hmirror", NONE)) != NONE && cs) { camHmirror = v != 0; cs->set_hmirror(cs, camHmirror); }
+  char b[300];
   snprintf(b, sizeof b, "{\"sensor\":%s,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d,\"ae\":%d,"
-           "\"gain\":%d,\"green_pct\":%.1f,\"table\":%s,\"recording\":%s}", sensorColor ? "true" : "false",
-           camBrightness, camContrast, camSaturation, camAe, camGainX, greenPermille / 10.0,
+           "\"gain\":%d,\"vflip\":%d,\"hmirror\":%d,\"green_pct\":%.1f,\"table\":%s,\"recording\":%s}", sensorColor ? "true" : "false",
+           camBrightness, camContrast, camSaturation, camAe, camGainX, camVflip, camHmirror, greenPermille / 10.0,
            tableDetected ? "true" : "false", recordingActive ? "true" : "false");
   return sendJson(req, 200, String(b));
 }
@@ -1898,8 +1902,8 @@ void setup() {
   // Mounted upside down: rotate 180 degrees on the sensor (free; also fixes
   // preview, thumbnails and the detector). If text looks mirrored afterwards,
   // set CAM_HMIRROR to 0.
-  s->set_vflip(s, CAM_VFLIP);
-  s->set_hmirror(s, CAM_HMIRROR);
+  s->set_vflip(s, camVflip);
+  s->set_hmirror(s, camHmirror);
   isOV5640 = s->id.PID == 0x5640;
   applyCameraTuning();
   applySpeed();

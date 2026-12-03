@@ -29,6 +29,7 @@ code{background:#20242c;padding:8px;border-radius:6px;display:block;font-size:12
 <div class="bar"><span id="t" class="pill off">-</span><span id="r" class="pill off">-</span>
 <span class="k" id="g">-</span><span class="k" id="fps"></span></div>
 <div id="s"></div>
+<div class="bar"><button id="bv">Flip upside down</button><button id="bh">Mirror left/right</button></div>
 <div class="k">Copy into capsure_fw.ino once it looks right:</div><code id="c"></code>
 <h2>Speed</h2>
 <div class="grid" id="sp"></div>
@@ -52,7 +53,9 @@ if(document.activeElement!==i){i.value=k=="gain"?gi(j[k]):j[k];document.getEleme
 const t=document.getElementById("t");t.textContent=j.table?"table":"no table";t.className="pill "+(j.table?"on":"off");
 const r=document.getElementById("r");r.textContent=j.recording?"recording":"paused";r.className="pill "+(j.recording?"on":"off");
 document.getElementById("g").textContent=`table colour ${j.green_pct.toFixed(1)}% (needs 10%)`;
-document.getElementById("c").textContent=`#define CAM_BRIGHTNESS     ${j.brightness}\n#define CAM_CONTRAST       ${j.contrast}\n#define CAM_SATURATION     ${j.saturation}\n#define CAM_AE_LEVEL       ${j.ae}\n#define CAM_GAIN_X         ${j.gain}`}
+document.getElementById("c").textContent=`#define CAM_BRIGHTNESS     ${j.brightness}\n#define CAM_CONTRAST       ${j.contrast}\n#define CAM_SATURATION     ${j.saturation}\n#define CAM_AE_LEVEL       ${j.ae}\n#define CAM_GAIN_X         ${j.gain}\n#define CAM_VFLIP     ${j.vflip}\n#define CAM_HMIRROR   ${j.hmirror}`}
+document.getElementById("bv").onclick=()=>fetch(`/admin/camera?vflip=${cur.vflip?0:1}`).then(r=>r.json()).then(show);
+document.getElementById("bh").onclick=()=>fetch(`/admin/camera?hmirror=${cur.hmirror?0:1}`).then(r=>r.json()).then(show);
 function poll(){fetch("/admin/camera").then(r=>r.json()).then(show).catch(()=>{}).finally(()=>setTimeout(poll,500))}
 let n=0,t0=Date.now();const v=document.getElementById("v");
 function next(){const im=new Image();im.onload=()=>{v.src=im.src;n++;
