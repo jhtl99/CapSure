@@ -68,7 +68,7 @@
 #define GREEN_ON_PCT       10          // spec: at least 10% of the frame
 #define GREEN_OFF_PCT      7           // must drop below this to switch off (hysteresis)
 #define TABLE_LOST_MS      1000        // no green for longer than this -> stop recording
-#define TABLE_GATES_RECORDING 1        // 0 = record all the time; detection is only reported
+#define TABLE_GATES_RECORDING 0        // 0 = record all the time; detection is only reported. 0 for testing (12/3): detection was too weak
 // What counts as a green pixel, in HSV. Keep the hue range symmetric around 120
 // (pure green) and inside 60-180, so it only matches pixels where green is the
 // largest channel, and the result does not depend on the decoder's R/B order.
