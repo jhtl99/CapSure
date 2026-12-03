@@ -1790,15 +1790,21 @@ void applyCameraTuning() {
   s->set_contrast(s, on ? camContrast : 0);
   s->set_saturation(s, on ? camSaturation : 0);
   s->set_ae_level(s, on ? camAe : 0);
-  // gainceiling_t: 0 = 2x, 1 = 4x ... 6 = 128x
+  // gainceiling_t: 0 = 2x, 1 = 4x ... 6 = 128x -- but only on the OV2640.
+  // The OV5640/OV3660 drivers write the value straight into the sensor's gain
+  // limit (0x3A18, 16 = 1x), so passing 6 there capped gain at 0.4x: no
+  // amplification at all, which made every clip near-black. Give those
+  // sensors the real gain, in 1/16 steps (max 1023 = ~64x).
   int gi = 0; while (gi < 6 && (2 << gi) < camGainX) gi++;
-  s->set_gainceiling(s, (gainceiling_t)(on ? gi : 2));
+  bool realGain = s->id.PID == 0x5640 || s->id.PID == 0x3660;
+  int ceiling = realGain ? min((on ? camGainX : 8) * 16, 1023) : (on ? gi : 2);
+  s->set_gainceiling(s, (gainceiling_t)ceiling);
   s->set_whitebal(s, 1); s->set_awb_gain(s, 1); s->set_wb_mode(s, 0);
   s->set_raw_gma(s, 1); s->set_lenc(s, 1);
   s->set_aec2(s, 0);                       // no night mode: it stretches frames in dim light and drops the fps
   Serial.printf("camera color: %s (brightness %d, contrast %d, saturation %d, ae %d, gain cap %dx)\n",
                 on ? "corrected on the sensor" : "raw (software correction)",
-                camBrightness, camContrast, camSaturation, camAe, 2 << gi);
+                camBrightness, camContrast, camSaturation, camAe, realGain ? ceiling / 16 : 2 << gi);
 }
 
 // Push the frame-rate settings (CAM_PLL_MUL etc.). Call after set_framesize,
