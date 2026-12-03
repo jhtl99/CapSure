@@ -104,7 +104,8 @@
 #define CAM_CONTRAST       1
 #define CAM_SATURATION     2
 #define CAM_AE_LEVEL       2           // -2..2; 2 is the sensor's maximum
-#define CAM_GAIN_X         128         // gain ceiling: 2, 4, 8, 16, 32, 64 or 128 (more = brighter + noisier)
+#define CAM_GAIN_X         32          // gain ceiling: 2, 4, 8, 16, 32, 64 or 128 (more = brighter + noisier).
+                                       // 64x (128 on the OV5640) gave grainy frames over 180 KB -> FB-OVF drops
 // Sensor clock. 10 MHz brightened 640x480 on the assumption of a ~60 fps
 // sensor, but at 1280x720 the OV3660 then only managed ~9 fps (measured 11/10).
 // 20 MHz is the full-speed clock. Check "sensor .. fps" in the status line:
