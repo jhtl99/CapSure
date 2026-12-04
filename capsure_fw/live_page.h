@@ -86,9 +86,11 @@ i.value=eff(k,j[key(k)]);document.getElementById("p_"+k).textContent=i.tagName==
 const [sys,pc]=mhz(j);
 const st=[["sensor fps",j.sensor_fps.toFixed(1)],["recorded fps",j.recording?j.rec_fps.toFixed(1):"paused"],["frame size",j.frame_kb.toFixed(0)+" KB"],
 ["brightness",j.luma+" / 255"],["exposure",j.ov5640?`${j.exposure} / ${j.vts} lines`:"n/a"],["gain",j.ov5640?j.gain_x.toFixed(1)+"x":"n/a"],["contrast",j.contrast+""],["clipped white",(j.clip_pm/10).toFixed(1)+"%"],
+["chip temp",j.temp_c.toFixed(0)+" °C"+(j.throttled?" (throttled)":"")],["left − right",(j.edge_glow>0?"+":"")+j.edge_glow],
 ["sensor clock",j.ov5640?sys.toFixed(0)+" MHz":"n/a"],["pixel clock",j.ov5640?pc.toFixed(1)+" MHz":"n/a"]];
 document.getElementById("sp").innerHTML=st.map(([a,b])=>`<div class="st"><span class="k">${a}</span><b>${b}</b></div>`).join("");
-let h;if(!j.ov5640)h=`Sensor PID 0x${j.pid.toString(16)} is not an OV5640: only XCLK and JPEG quality apply.`;
+let h;if(j.throttled)h=`Throttled for heat: chip at ${j.temp_c.toFixed(0)} °C, so the sensor clock is lowered (fewer fps, less glow). It returns to normal once it cools.`;
+else if(!j.ov5640)h=`Sensor PID 0x${j.pid.toString(16)} is not an OV5640: only XCLK and JPEG quality apply.`;
 else if(j.sensor_fps>=24.5)h="The sensor keeps up with 24 fps.";
 else if(j.exposure>=j.vts-8)h="Exposure is stretching frames past "+j.vts+" lines and fps is under 24: shorten frame length or max exposure, or add light.";
 else h="Exposure fits in the frame, so frame timing is the limit: shorten the line length (HTS) or raise the PLL multiplier / XCLK.";

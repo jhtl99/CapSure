@@ -115,18 +115,30 @@
 // block it prints here. 0 = keep the camera driver's own value. OV5640 only,
 // except CAM_JPEG_Q. Sweep 11/23 (pool room): 20 MHz, x240, HTS 2200 gave
 // 32.7 sensor fps, vs 14.6 with the driver's 2644-clock lines.
-#define CAM_PLL_MUL        240         // sensor PLL multiplier; driver: 200. Higher = faster sensor clock (more fps, more heat, may glitch)
+#define CAM_PLL_MUL        180         // sensor PLL multiplier; driver: 200. Higher = faster sensor clock = more fps but
+                                       // more heat. 240 gave 33 fps, but a hot OV5640 glows bright on one side of the
+                                       // frame (12/3). 180 still gives ~28 fps with 744-line frames and a full 33 ms
+                                       // exposure, and runs the sensor 25% cooler.
 #define CAM_PCLK_DIV       0           // pixel-clock divider; driver: 4. Lower = faster output to the ESP
 #define CAM_MAX_EXP        0           // longest exposure, in sensor lines; driver: 984. A 1280x720 frame is 744 lines,
                                        // so above that the sensor stretches frames in dim light (fewer fps)
 #define CAM_HTS            2200        // line length in sensor clocks; driver: 2644 at 1280x720. Shorter lines = shorter
                                        // frames = more fps at the same clock (Linux's OV5640 driver uses 1892 for 720p30)
-#define CAM_VTS            1040        // frame length in lines; driver: 744 at 1280x720. The sensor runs faster than the
-                                       // 24 fps we keep, so lengthen the frame (~27 fps at 1040, 35 us lines) and let
-                                       // exposure use it: more light per frame = less gain, less noise. Max exposure
-                                       // follows it (VTS - 8) unless CAM_MAX_EXP is set. With the 60 Hz filter on,
-                                       // exposure moves in 1/120 s steps, so 4 steps (33 ms, ~940 lines) is the most
-                                       // that fits under 24 fps; 1040 keeps that plus some fps margin.
+#define CAM_VTS            0           // frame length in lines; 0 = driver's 744 at 1280x720. Longer frames give exposure
+                                       // more time but fewer fps; max exposure follows it (VTS - 8) unless CAM_MAX_EXP is
+                                       // set. With the 60 Hz filter on, exposure moves in 1/120 s steps, so 4 steps
+                                       // (33 ms) is the most that fits under 24 fps. Rather than a fast clock plus long
+                                       // frames (hot), we now slow the clock (CAM_PLL_MUL 180) so 744 lines already
+                                       // last ~35 ms: same light, same ~28 fps, less heat.
+// Thermal throttle. A hot OV5640 adds a bright glow on one side of the image.
+// The camera has no thermometer we can read, so the ESP32-S3's own die
+// temperature (same board, same heat) is the proxy. Above THERM_HOT_C the
+// sensor clock drops to THERM_PLL_MUL (~24-25 fps, cooler) and Wi-Fi transmit
+// power drops; below THERM_COOL_C it goes back. Watch "chip temp" on /live and
+// in the serial status line, and tune these to where the glow appears.
+#define THERM_HOT_C        68
+#define THERM_COOL_C       60
+#define THERM_PLL_MUL      160
 #define CAM_BAND           60          // flicker filter: 60 = US mains lights, 50, -1 = off, 0 = driver (50 Hz).
                                        // Its step is worked out from the line time, so it stays right after clock changes.
 #define CAM_JPEG_Q         12          // JPEG quality 8..30: lower = sharper but bigger frames
@@ -207,6 +219,9 @@ int camVflip = CAM_VFLIP, camHmirror = CAM_HMIRROR;
 // frame-rate settings (see CAM_PLL_MUL above) and what they achieve
 int camXclkMhz = CAM_XCLK_HZ / 1000000, camPllMul = CAM_PLL_MUL, camPclkDiv = CAM_PCLK_DIV;
 int camHts = CAM_HTS, camVts = CAM_VTS;
+volatile int thermalLevel = 0;                     // 1 = throttled for heat (see THERM_HOT_C)
+volatile float chipTempC = 0;
+volatile int32_t detEdgeGlow = 0;                  // mean luma of the left quarter minus the right quarter
 int camMaxExp = CAM_MAX_EXP, camBand = CAM_BAND, camJpegQ = CAM_JPEG_Q;
 bool isOV5640 = false;
 void applySpeed();
@@ -483,7 +498,7 @@ void detectTask(void *) {
     int64_t t0 = esp_timer_get_time();
     bool ok = JPG_TO_565(detBuf, detLen, det565, 3);                  // scale 3 = 1/8: 640x480 -> 80x60
     struct { uint32_t green, total; } c = {0, 0};
-    uint32_t lumaSum = 0, clip = 0, dark = 0; uint64_t lumaSq = 0;
+    uint32_t lumaSum = 0, clip = 0, dark = 0, leftSum = 0, rightSum = 0, sideN = 0; uint64_t lumaSq = 0;
     if (ok) {
       uint8_t r, g, b;
       for (int i = 0; i < DET_W * DET_H; i++) {
@@ -493,6 +508,8 @@ void detectTask(void *) {
         uint32_t y = (r * 77 + g * 150 + b * 29) >> 8;
         lumaSum += y; lumaSq += y * y;
         if (y >= 250) clip++; else if (y <= 8) dark++;
+        int col = i % DET_W;
+        if (col < DET_W / 4) { leftSum += y; sideN++; } else if (col >= DET_W - DET_W / 4) rightSum += y;
         c.total++;
       }
     }
@@ -505,6 +522,7 @@ void detectTask(void *) {
       float m = (float)lumaSum / c.total, var = (float)lumaSq / c.total - m * m;
       detContrast = (uint32_t)sqrtf(var > 0 ? var : 0);
       detClipPm = clip * 1000 / c.total; detDarkPm = dark * 1000 / c.total;
+      if (sideN) detEdgeGlow = (int32_t)(leftSum / sideN) - (int32_t)(rightSum / sideN);
     }
     greenPermille = pm;
     detectChecks++;
@@ -1485,10 +1503,11 @@ static esp_err_t hSpeed(httpd_req_t *req) {
   char b[640];
   snprintf(b, sizeof b, "{\"ov5640\":%s,\"pid\":%d,\"xclk\":%d,\"mul\":%d,\"pclk\":%d,\"hts_set\":%d,\"vts_set\":%d,\"maxexp\":%d,\"band\":%d,\"q\":%d,"
            "\"sensor_fps\":%.1f,\"rec_fps\":%.1f,\"frame_kb\":%.1f,\"luma\":%lu,\"hts\":%d,\"vts\":%d,\"exposure\":%d,"
-           "\"gain_x\":%.1f,\"contrast\":%lu,\"clip_pm\":%lu,\"dark_pm\":%lu,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
+           "\"gain_x\":%.1f,\"contrast\":%lu,\"clip_pm\":%lu,\"dark_pm\":%lu,\"temp_c\":%.1f,\"throttled\":%s,\"edge_glow\":%ld,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
            isOV5640 ? "true" : "false", s ? s->id.PID : 0, camXclkMhz, camPllMul, camPclkDiv, camHts, camVts, camMaxExp, camBand, camJpegQ,
            rateSensorFps, rateRecFps, rateFrameKB, (unsigned long)detLuma, hts, vts, expo, gain / 16.0f,
            (unsigned long)detContrast, (unsigned long)detClipPm, (unsigned long)detDarkPm,
+           chipTempC, thermalLevel ? "true" : "false", (long)detEdgeGlow,
            (unsigned long)dropped, recordingActive ? "true" : "false", tableDetected ? "true" : "false");
   return sendJson(req, 200, String(b));
 }
@@ -1734,6 +1753,7 @@ bool apOn = false, serversStarted = false;
 void apStart() {
   WiFi.mode(WIFI_AP);
   applyRadio(reqChannel, reqBw);
+  WiFi.setTxPower(thermalLevel ? WIFI_POWER_8_5dBm : WIFI_POWER_19_5dBm);
   Serial.print(">>> Wi-Fi ON, AP up, IP: "); Serial.println(WiFi.softAPIP());
   if (!serversStarted) { startApi(); if (ENABLE_WEB8080) startWeb(); serversStarted = true; }
   apOn = true;
@@ -1839,8 +1859,11 @@ void applySpeed() {
   s->set_xclk(s, LEDC_TIMER_0, camXclkMhz);
   s->set_quality(s, camJpegQ);
   if (isOV5640) {
-    // Same call the driver makes for JPEG at 1280x720, with our multiplier and divider.
-    s->set_pll(s, 0, camPllMul ? camPllMul : 200, 4, 0, 2, 2, 1, camPclkDiv ? camPclkDiv : 4);
+    // Same call the driver makes for JPEG at 1280x720, with our multiplier and
+    // divider. When throttled for heat, a slower clock (see THERM_PLL_MUL).
+    int mul = camPllMul ? camPllMul : 200;
+    if (thermalLevel && THERM_PLL_MUL < mul) mul = THERM_PLL_MUL;
+    s->set_pll(s, 0, mul, 4, 0, 2, 2, 1, camPclkDiv ? camPclkDiv : 4);
     int hts = camHts ? camHts : 2644;
     s->set_reg(s, 0x380C, 0xFFFF, hts);                       // line length (HTS)
     s->set_reg(s, 0x380E, 0xFFFF, camVts ? camVts : 744);    // frame length (VTS); driver: 744
@@ -1851,7 +1874,7 @@ void applySpeed() {
     // 60 Hz mains). The driver's steps (246 / 295 lines) assume its own clocks,
     // so work them out from our line time. Sensor clock = xclk * mul / 80 MHz
     // (driver formula; matched the measured 35 us lines at 20 MHz x240, HTS 2200).
-    float lineUs = hts / (camXclkMhz * (float)(camPllMul ? camPllMul : 200) / 80.0f);
+    float lineUs = hts / (camXclkMhz * (float)mul / 80.0f);
     int step60 = (int)(8333.0f / lineUs), step50 = (int)(10000.0f / lineUs);
     s->set_reg(s, 0x3A0A, 0xFFFF, step60);                    // 60 Hz band step, lines
     s->set_reg(s, 0x3A08, 0xFFFF, step50);                    // 50 Hz band step, lines
@@ -1867,6 +1890,7 @@ void applySpeed() {
                 camXclkMhz, camPllMul ? camPllMul : 200, camPclkDiv ? camPclkDiv : 4, camHts ? camHts : 2644, camVts ? camVts : 744,
                 camMaxExp ? camMaxExp : camVts ? camVts - 8 : 984,
                 camBand, camJpegQ, isOV5640 ? "" : " (not an OV5640: only xclk and q apply)");
+  if (thermalLevel) Serial.printf("  THROTTLED for heat: sensor PLL x%d\n", THERM_PLL_MUL);
 }
 
 void fail(const char *msg) { for (;;) { Serial.println(msg); delay(3000); } }
@@ -2036,6 +2060,22 @@ void loop() {
     else swCount = 0;
   }
 
+  // Thermal throttle: check the chip temperature every 2 s (hysteresis between
+  // THERM_COOL_C and THERM_HOT_C so it doesn't flip back and forth).
+  static uint32_t lastTemp = 0;
+  if (millis() - lastTemp >= 2000) {
+    lastTemp = millis();
+    float t = temperatureRead();
+    chipTempC = chipTempC ? chipTempC * 0.7f + t * 0.3f : t;  // smooth the noisy reading
+    int want = chipTempC >= THERM_HOT_C ? 1 : chipTempC <= THERM_COOL_C ? 0 : thermalLevel;
+    if (want != thermalLevel) {
+      thermalLevel = want;
+      Serial.printf(">>> %s: chip %.1f C\n", want ? "HOT, throttling camera clock and Wi-Fi power" : "cooled down, full speed again", chipTempC);
+      applySpeed();
+      if (apOn) WiFi.setTxPower(want ? WIFI_POWER_8_5dBm : WIFI_POWER_19_5dBm);
+    }
+  }
+
   // buffer_healthy = no drops in the last 60 s (12 x 5 s samples)
   static uint32_t dropHist[12] = {0}; static int hi = 0;
   static uint32_t lastPrint = 0, lastF = 0, lastA = 0, lastStorage = 0;
@@ -2046,10 +2086,11 @@ void loop() {
     dropHist[hi] = d; hi = (hi + 1) % 12;
     // "sensor" is what the camera delivers; "fps" is what we keep (target 24).
     // If sensor drops below ~26 at this resolution, raise CAM_XCLK_HZ.
-    Serial.printf("sensor %.1f fps | fps %.1f | audio %.0f blk/s | queue peak %u KB | dropped %lu | worst write %lu ms | rolling %d segs | errors %lu | table %s (green %.1f%%) | %s | wifi %s\n",
+    Serial.printf("sensor %.1f fps | fps %.1f | audio %.0f blk/s | queue peak %u KB | dropped %lu | worst write %lu ms | rolling %d segs | errors %lu | table %s (green %.1f%%) | %s | wifi %s | chip %.0f C%s\n",
                   (sf - lastSF) / 5.0, (f - lastF) / 5.0, (a - lastA) / 5.0, (unsigned)(peakQueued / 1024),
                   (unsigned long)d, (unsigned long)worstWrite, unprotCount, (unsigned long)writeErrors,
-                  tableDetected ? "YES" : "no", greenPermille / 10.0, recordingActive ? "REC" : "paused", apOn ? "on" : "off");
+                  tableDetected ? "YES" : "no", greenPermille / 10.0, recordingActive ? "REC" : "paused", apOn ? "on" : "off",
+                  chipTempC, thermalLevel ? " THROTTLED" : "");
     lastF = f; lastA = a; lastSF = sf; lastPrint = millis(); worstWrite = 0;
   }
   if (millis() - lastStorage >= 30000) {                    // f_getfree can be slow; keep it off the hot paths
