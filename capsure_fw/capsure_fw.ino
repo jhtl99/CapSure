@@ -1999,6 +1999,10 @@ void setup() {
 }
 
 void loop() {
+  // Stall detector: everything in loop() (button saves, LED, Wi-Fi switch,
+  // status) waits while one iteration is stuck, so report long gaps.
+  static uint32_t lastIter = 0, worstGap = 0;
+  { uint32_t nowMs = millis(); if (lastIter && nowMs - lastIter > worstGap) worstGap = nowMs - lastIter; lastIter = nowMs; }
   static int64_t lastBtn = 0;
   if (btnFlag) {
     btnFlag = false;
@@ -2065,13 +2069,17 @@ void loop() {
   static uint32_t lastTemp = 0;
   if (millis() - lastTemp >= 2000) {
     lastTemp = millis();
+    uint32_t t0 = millis();
     float t = temperatureRead();
+    if (millis() - t0 > 100) Serial.printf("[slow] temperatureRead took %lu ms\n", (unsigned long)(millis() - t0));
     chipTempC = chipTempC ? chipTempC * 0.7f + t * 0.3f : t;  // smooth the noisy reading
     int want = chipTempC >= THERM_HOT_C ? 1 : chipTempC <= THERM_COOL_C ? 0 : thermalLevel;
     if (want != thermalLevel) {
       thermalLevel = want;
       Serial.printf(">>> %s: chip %.1f C\n", want ? "HOT, throttling camera clock and Wi-Fi power" : "cooled down, full speed again", chipTempC);
+      uint32_t a0 = millis();
       applySpeed();
+      if (millis() - a0 > 100) Serial.printf("[slow] applySpeed took %lu ms\n", (unsigned long)(millis() - a0));
       if (apOn) WiFi.setTxPower(want ? WIFI_POWER_8_5dBm : WIFI_POWER_19_5dBm);
     }
   }
@@ -2085,16 +2093,23 @@ void loop() {
     bufferHealthy = (d == dropHist[hi]);
     dropHist[hi] = d; hi = (hi + 1) % 12;
     // "sensor" is what the camera delivers; "fps" is what we keep (target 24).
-    // If sensor drops below ~26 at this resolution, raise CAM_XCLK_HZ.
+    // Rates use the real time since the last line: loop() can be held up, and
+    // dividing by a fixed 5 s then inflated them (168 "fps" after a 30 s stall).
+    float secs = (millis() - lastPrint) / 1000.0f;
+    if (lastPrint == 0 || secs < 1) secs = 5;
+    if (secs > 7) Serial.printf("[slow] status line late: %.1f s since the last one (longest loop() gap %lu ms)\n", secs, (unsigned long)worstGap);
+    worstGap = 0;
     Serial.printf("sensor %.1f fps | fps %.1f | audio %.0f blk/s | queue peak %u KB | dropped %lu | worst write %lu ms | rolling %d segs | errors %lu | table %s (green %.1f%%) | %s | wifi %s | chip %.0f C%s\n",
-                  (sf - lastSF) / 5.0, (f - lastF) / 5.0, (a - lastA) / 5.0, (unsigned)(peakQueued / 1024),
+                  (sf - lastSF) / secs, (f - lastF) / secs, (a - lastA) / secs, (unsigned)(peakQueued / 1024),
                   (unsigned long)d, (unsigned long)worstWrite, unprotCount, (unsigned long)writeErrors,
                   tableDetected ? "YES" : "no", greenPermille / 10.0, recordingActive ? "REC" : "paused", apOn ? "on" : "off",
                   chipTempC, thermalLevel ? " THROTTLED" : "");
     lastF = f; lastA = a; lastSF = sf; lastPrint = millis(); worstWrite = 0;
   }
   if (millis() - lastStorage >= 30000) {                    // f_getfree can be slow; keep it off the hot paths
+    uint32_t s0 = millis();
     storageFreeMb = (SD.totalBytes() - SD.usedBytes()) / (1024 * 1024);
+    if (millis() - s0 > 500) Serial.printf("[slow] SD free-space check took %lu ms\n", (unsigned long)(millis() - s0));
     lastStorage = millis();
   }
   delay(10);
