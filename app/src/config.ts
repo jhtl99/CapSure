@@ -20,7 +20,7 @@ export const MOCK_URL = 'http://localhost:8080';
 export const DEFAULT_BASE_URL = DEVICE_URL;
 
 /** Shown in the connect steps. Must match AP_SSID / AP_PASS in the firmware. */
-export const HAT_NETWORK = 'CapSure-1234';
+export const HAT_NETWORK = 'CapSure-5678';
 export const HAT_PASSWORD = 'capsure123';
 
 /** How often the connect screen looks for the hat on its own. */
