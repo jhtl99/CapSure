@@ -100,10 +100,12 @@
 // Tuned 11/10 in the pool room with /live (dim, warm overhead lights): the
 // table reads ~32% table colour. The earlier brightness -2 / gain cap 8x
 // crushed this room to near black.
-#define CAM_BRIGHTNESS     2           // -2..2; 2 is the sensor's maximum
-#define CAM_CONTRAST       1
-#define CAM_SATURATION     2
-#define CAM_AE_LEVEL       2           // -2..2; 2 is the sensor's maximum
+// 12/3: all 0 ("raw"). The +2 values were tuned while a gain bug kept the
+// OV5640 at 1x; with gain working they wash the picture out. Raw looked best.
+#define CAM_BRIGHTNESS     0           // -2..2; 2 is the sensor's maximum
+#define CAM_CONTRAST       0
+#define CAM_SATURATION     0
+#define CAM_AE_LEVEL       0           // -2..2; 2 is the sensor's maximum
 #define CAM_GAIN_X         32          // gain ceiling: 2, 4, 8, 16, 32, 64 or 128 (more = brighter + noisier).
                                        // 64x (128 on the OV5640) gave grainy frames over 180 KB -> FB-OVF drops
 // Sensor clock. 10 MHz brightened 640x480 on the assumption of a ~60 fps
@@ -222,6 +224,21 @@ int camHts = CAM_HTS, camVts = CAM_VTS;
 volatile int thermalLevel = 0;                     // 1 = throttled for heat (see THERM_HOT_C)
 volatile float chipTempC = 0;
 volatile int32_t detEdgeGlow = 0;                  // mean luma of the left quarter minus the right quarter
+// Heat test: put the sensor in standby to cool, then wake it for one snapshot,
+// to tell heat glow/streaks from other causes. Serial c/p/r or /live buttons.
+#define SNAP_SLOTS      3
+#define SNAP_SETTLE_MS  1500                       // after waking, let auto-exposure settle before the shot
+struct Snap { uint8_t *buf; size_t len; uint32_t id; bool cooled; uint32_t standbySec; float tempC;
+              float gainX; int expo; int luma; int glow; uint32_t atMs; };
+Snap snaps[SNAP_SLOTS];
+uint32_t snapCount = 0;                            // snapshots finished; newest is in slot (snapCount-1) % SNAP_SLOTS
+volatile bool camStandby = false;                  // sensor powered down, camera task idle
+volatile int64_t snapAfterUs = -1;                 // >= 0: copy the first frame taken at or after this time
+volatile int snapSlot = 0; volatile bool snapDone = false;
+bool snapCooled = false; uint32_t snapStandbySec = 0; float snapTempC = 0;
+uint32_t standbySinceMs = 0;
+uint8_t *snap565 = nullptr;
+void camCool(); void takeSnapshot(); void camResume();
 int camMaxExp = CAM_MAX_EXP, camBand = CAM_BAND, camJpegQ = CAM_JPEG_Q;
 bool isOV5640 = false;
 void applySpeed();
@@ -311,6 +328,7 @@ bool pushPacket(uint8_t type, int64_t ts, const uint8_t *src, uint32_t len) {
 void cameraTask(void *) {
   for (;;) {
     if (captureStop) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+    if (camStandby) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }    // heat test: sensor is off
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) continue;
     sensorFrames++;
@@ -328,6 +346,11 @@ void cameraTask(void *) {
       }
     }
 
+    if (snapAfterUs >= 0 && ts >= snapAfterUs && !snapDone && fb->len <= PREVIEW_MAX && snaps[snapSlot].buf) {
+      memcpy(snaps[snapSlot].buf, fb->buf, fb->len);        // heat-test snapshot
+      snaps[snapSlot].len = fb->len;
+      snapAfterUs = -1; snapDone = true;
+    }
     if (previewWant && previewBuf && fb->len <= PREVIEW_MAX) {   // preview may use any frame
       memcpy(previewBuf, fb->buf, fb->len);
       previewLen = fb->len;
@@ -1377,6 +1400,7 @@ static esp_err_t hClipDelete(httpd_req_t *req) {
 }
 
 static esp_err_t hPreview(httpd_req_t *req) {
+  if (camStandby) return sendErr(req, 503, "standby", "camera is cooling (heat test)");
   xSemaphoreTake(previewReady, 0);                          // clear a stale give
   previewWant = true;
   if (xSemaphoreTake(previewReady, pdMS_TO_TICKS(1500)) != pdTRUE) {
@@ -1512,6 +1536,46 @@ static esp_err_t hSpeed(httpd_req_t *req) {
   return sendJson(req, 200, String(b));
 }
 
+// Heat test. GET /admin/snapshot[?do=cool|shot|resume] -> state + snapshot list
+//            GET /api/snapshot?slot=N                -> that snapshot's JPEG
+static esp_err_t hSnapshot(httpd_req_t *req) {
+  char act[12] = "";
+  size_t ql = httpd_req_get_url_query_len(req);
+  if (ql > 0 && ql < 64) {
+    char q[64]; httpd_req_get_url_query_str(req, q, sizeof q);
+    httpd_query_key_value(q, "do", act, sizeof act);
+  }
+  if (!strcmp(act, "cool")) camCool();
+  else if (!strcmp(act, "shot")) takeSnapshot();
+  else if (!strcmp(act, "resume")) camResume();
+  String j = "{\"state\":\"";
+  j += snapAfterUs >= 0 ? "capturing" : camStandby ? "cooling" : "running";
+  j += "\",\"standby_s\":" + String(camStandby ? (millis() - standbySinceMs) / 1000 : 0);
+  j += ",\"temp_c\":" + String(chipTempC, 1) + ",\"snaps\":[";
+  uint32_t n = min(snapCount, (uint32_t)SNAP_SLOTS);
+  for (uint32_t k = 0; k < n; k++) {                        // newest first
+    int slot = (snapCount - 1 - k) % SNAP_SLOTS;
+    const Snap &sn = snaps[slot];
+    char b[260];
+    snprintf(b, sizeof b, "%s{\"slot\":%d,\"id\":%lu,\"cooled\":%s,\"standby_s\":%lu,\"temp_c\":%.1f,\"gain_x\":%.1f,"
+             "\"exposure\":%d,\"luma\":%d,\"glow\":%d,\"ago_s\":%lu,\"kb\":%u}", k ? "," : "", slot, (unsigned long)sn.id,
+             sn.cooled ? "true" : "false", (unsigned long)sn.standbySec, sn.tempC, sn.gainX, sn.expo, sn.luma, sn.glow,
+             (unsigned long)((millis() - sn.atMs) / 1000), (unsigned)(sn.len / 1024));
+    j += b;
+  }
+  j += "]}";
+  return sendJson(req, 200, j);
+}
+
+static esp_err_t hSnapImg(httpd_req_t *req) {
+  int slot = queryInt(req, "slot", -1);
+  if (slot < 0 || slot >= SNAP_SLOTS || !snaps[slot].buf || !snaps[slot].len)
+    return sendErr(req, 404, "not_found", "no snapshot in that slot");
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, (const char *)snaps[slot].buf, snaps[slot].len);
+}
+
 // GET /live : a page that shows what the camera sees (~5 frames/s from
 // /api/preview), whether it counts as the table, and sliders for the sensor
 // settings. Open it in a phone or laptop browser on the CapSure network.
@@ -1599,6 +1663,8 @@ void startApi() {
   regUri("/admin/table", HTTP_GET, hTable);
   regUri("/admin/camera", HTTP_GET, hCamera);
   regUri("/admin/speed", HTTP_GET, hSpeed);
+  regUri("/admin/snapshot", HTTP_GET, hSnapshot);
+  regUri("/api/snapshot", HTTP_GET, hSnapImg);
   regUri("/live", HTTP_GET, hLive);
   regUri("/bench/sd", HTTP_GET, hBenchSd);
   Serial.println("httpd on :80");
@@ -1895,6 +1961,80 @@ void applySpeed() {
   if (thermalLevel) Serial.printf("  THROTTLED for heat: sensor PLL x%d\n", THERM_PLL_MUL);
 }
 
+// ---- heat test ----
+// OV5640 software standby (0x3008 = 0x42) stops the sensor so it cools while
+// the ESP keeps running; registers are kept, so waking (0x02) is instant.
+void camCool() {
+  if (camStandby) return;
+  setRecording(false, "heat test: camera in standby to cool");
+  camStandby = true;
+  vTaskDelay(pdMS_TO_TICKS(100));                          // let the camera task stop grabbing
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x42);
+  standbySinceMs = millis();
+  Serial.printf(">>> heat test: camera OFF to cool (chip %.1f C). 'p' = snapshot, 'r' = resume.\n", chipTempC);
+}
+
+void camWake() {
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x02);
+  camStandby = false;
+}
+
+// One frame into the next snapshot slot. From standby: wake, wait
+// SNAP_SETTLE_MS for exposure, grab, and go back to standby (see loop()).
+void takeSnapshot() {
+  if (snapAfterUs >= 0 || snapDone) return;               // one at a time
+  snapCooled = camStandby;
+  snapStandbySec = camStandby ? (millis() - standbySinceMs) / 1000 : 0;
+  snapTempC = chipTempC;
+  snapSlot = snapCount % SNAP_SLOTS;
+  if (snapCooled) camWake();
+  snapAfterUs = esp_timer_get_time() + (snapCooled ? SNAP_SETTLE_MS * 1000LL : 0);
+  Serial.printf(">>> heat test: snapshot %s (chip %.1f C)...\n",
+                snapCooled ? "after cooling, waking the camera" : "while running", snapTempC);
+}
+
+void camResume() {
+  snapAfterUs = -1;
+  if (camStandby) camWake();
+  setRecording(!TABLE_GATES_RECORDING || tableDetected, "heat test over, camera back on");
+}
+
+// Called from loop() once the camera task has copied the frame.
+void finishSnapshot() {
+  Snap &sn = snaps[snapSlot];
+  sn.id = snapCount + 1; sn.cooled = snapCooled; sn.standbySec = snapStandbySec; sn.tempC = snapTempC;
+  sn.atMs = millis(); sn.luma = 0; sn.glow = 0;
+  sensor_t *s = esp_camera_sensor_get();
+  sn.gainX = 0; sn.expo = 0;
+  if (s && isOV5640) {
+    sn.gainX = (s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF) / 16.0f;
+    sn.expo = s->get_reg(s, 0x3500, 0xFFFFFF) >> 4;
+  }
+  if (snapCooled) {                                        // back to cooling right away
+    camStandby = true;
+    if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x42);
+  }
+  if (snap565 && JPG_TO_565(sn.buf, sn.len, snap565, 3)) { // brightness and left-right glow, like the detector
+    uint32_t sum = 0, l = 0, r = 0, ln = 0;
+    uint8_t R, G, B;
+    for (int i = 0; i < DET_W * DET_H; i++) {
+      unpack565(snap565 + 2 * i, R, G, B);
+      uint32_t y = (R * 77 + G * 150 + B * 29) >> 8;
+      sum += y;
+      int col = i % DET_W;
+      if (col < DET_W / 4) { l += y; ln++; } else if (col >= DET_W - DET_W / 4) r += y;
+    }
+    sn.luma = sum / (DET_W * DET_H);
+    if (ln) sn.glow = (int)(l / ln) - (int)(r / ln);
+  }
+  snapCount++;
+  snapDone = false;
+  Serial.printf(">>> heat test: snapshot #%lu %s | chip %.1f C | gain %.1fx | exposure %d lines | brightness %d | left-right %+d | %u KB. See /live.\n",
+                (unsigned long)sn.id, sn.cooled ? "COOLED" : "HOT", sn.tempC, sn.gainX, sn.expo, sn.luma, sn.glow, (unsigned)(sn.len / 1024));
+}
+
 void fail(const char *msg) { for (;;) { Serial.println(msg); delay(3000); } }
 
 void setup() {
@@ -1973,6 +2113,8 @@ void setup() {
   previewBuf = (uint8_t *)ps_malloc(PREVIEW_MAX);
   previewReady = xSemaphoreCreateBinary();
   detBuf = (uint8_t *)ps_malloc(PREVIEW_MAX);
+  for (int i = 0; i < SNAP_SLOTS; i++) { snaps[i] = Snap{}; snaps[i].buf = (uint8_t *)ps_malloc(PREVIEW_MAX); }
+  snap565 = (uint8_t *)ps_malloc(DET_W * DET_H * 2);
   det565 = (uint8_t *)ps_malloc(DET_W * DET_H * 2);                   // 9.6 KB; CPU-only, PSRAM is fine
   detReady = xSemaphoreCreateBinary();
   calibrateDecoder();
@@ -1997,7 +2139,7 @@ void setup() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
   Serial.printf("Pins: save button D0, LED D4, Wi-Fi switch D1 (%s)\n",
                 WIFI_SWITCH_ENABLED ? "LOW = on" : "ignored, AP always on");
-  Serial.println("Recording. Serial: s = save, l = list clips, x = safe shutdown, b = button debug, d = detection on/off, h = heap, g = toggle per-check green output, t = table status");
+  Serial.println("Recording. Serial: s = save, l = list clips, x = safe shutdown, b = button debug, d = detection on/off, h = heap, g = toggle per-check green output, t = table status, c = cool camera (heat test), p = snapshot, r = resume");
 }
 
 void loop() {
@@ -2039,6 +2181,9 @@ void loop() {
     char ch = Serial.read();
     if (ch == 'x') safeShutdown();                           // does not return
     if (ch == 's') requestSave(esp_timer_get_time());
+    if (ch == 'c') camCool();
+    if (ch == 'p') takeSnapshot();
+    if (ch == 'r') camResume();
     if (ch == 'l') listReq = true;
     if (ch == 'b') { btnDebug = !btnDebug; Serial.printf("button debug %s (D0 = GPIO%d, now %s)\n", btnDebug ? "ON" : "OFF",
                                                        (int)SAVE_PIN, digitalRead(SAVE_PIN) == LOW ? "LOW" : "HIGH"); }
@@ -2064,6 +2209,16 @@ void loop() {
     bool on = wifiSwitchOn();
     if (on != apOn) { if (++swCount >= 3) { swCount = 0; on ? apStart() : apStop(); } }
     else swCount = 0;
+  }
+
+  if (snapDone) finishSnapshot();
+  { // heat test: report cooling progress every 15 s
+    static uint32_t lastCoolMsg = 0;
+    if (camStandby && snapAfterUs < 0 && millis() - lastCoolMsg >= 15000) {
+      lastCoolMsg = millis();
+      Serial.printf("heat test: cooling %lu s, chip %.1f C ('p' = snapshot, 'r' = resume)\n",
+                    (unsigned long)((millis() - standbySinceMs) / 1000), chipTempC);
+    }
   }
 
   // Thermal throttle: check the chip temperature every 2 s (hysteresis between

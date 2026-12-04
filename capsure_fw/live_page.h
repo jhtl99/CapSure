@@ -32,6 +32,11 @@ code{background:#20242c;padding:8px;border-radius:6px;display:block;font-size:12
 <div class="bar"><button id="braw">Show raw</button><button id="bv">Flip upside down</button><button id="bh">Mirror left/right</button></div>
 <div class="k" id="rawk"></div>
 <div class="k">Copy into capsure_fw.ino once it looks right:</div><code id="c"></code>
+<h2>Heat test</h2>
+<div id="ht" class="k">-</div>
+<div class="bar"><button id="hc">Cool down (camera off)</button><button id="hp">Take snapshot</button><button id="hr">Resume recording</button></div>
+<div class="k">Cool down turns the sensor off so it cools (recording pauses, LED off). Take snapshot wakes it for one frame, then it keeps cooling. Take one while it's hot too, to compare. Serial keys: c, p, r.</div>
+<div id="snaps" style="display:grid;gap:10px"></div>
 <h2>Picture quality sweep</h2>
 <div class="bar"><button id="qsw">Run quality sweep (~70 s)</button><span class="k" id="qswk">Keep the camera still on the table. Tries 18 gain / exposure / brightness combinations at your current speed settings and grabs a frame of each. Tap a row to use it.</span></div>
 <div class="tw"><table id="qres"></table></div>
@@ -131,5 +136,17 @@ document.getElementById("qres").innerHTML=`<tr><th>frame</th><th>gain</th><th>ex
 qrows.map((r,i)=>`<tr data-q="${i}" class="${r===best?"best":""}"><td>${r.img?`<img src="${r.img}">`:"-"}</td><td>${r.g}x</td><td>${r.a}</td><td>${r.br}</td>`+
 (r.j?`<td>${r.j.luma}</td><td>${r.j.contrast}</td><td>${(r.j.clip_pm/10).toFixed(1)}%</td><td>${r.j.frame_kb.toFixed(0)}${r.j.frame_kb>140?" !":""}</td><td>${r.j.sensor_fps.toFixed(1)}</td>`:`<td colspan="5">no reading</td>`)+`</tr>`).join("");
 document.querySelectorAll("#qres tr[data-q]").forEach(t=>t.onclick=()=>{if(!sweeping)fetch("/admin/camera?"+qrows[+t.dataset.q].q).then(r=>r.json()).then(show)})}
-poll();next();spoll();
+// ---- heat test ----
+let snapKey="";const mmss=s=>`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
+const hact=a=>fetch("/admin/snapshot?do="+a).then(r=>r.json()).then(hshow).catch(()=>{});
+document.getElementById("hc").onclick=()=>hact("cool");
+document.getElementById("hp").onclick=()=>hact("shot");
+document.getElementById("hr").onclick=()=>hact("resume");
+function hshow(j){const st={running:"Camera running",cooling:`Cooling: camera off for ${mmss(j.standby_s)}`,capturing:"Waking the camera for a snapshot..."}[j.state];
+document.getElementById("ht").textContent=`${st} · chip ${j.temp_c.toFixed(1)} °C`;
+const key=j.snaps.map(s=>s.id).join(",");if(key===snapKey)return;snapKey=key;
+document.getElementById("snaps").innerHTML=j.snaps.map(s=>`<div class="st"><img src="/api/snapshot?slot=${s.slot}&id=${s.id}" style="width:100%;border-radius:6px;display:block;margin-bottom:6px">`+
+`<span class="k">#${s.id} · <b style="display:inline;font-size:inherit;color:${s.cooled?"#4cc488":"#f0a648"}">${s.cooled?`COOLED ${mmss(s.standby_s)}`:"HOT (running)"}</b> · chip ${s.temp_c.toFixed(1)} °C · gain ${s.gain_x.toFixed(1)}x · exposure ${s.exposure} lines · brightness ${s.luma} · left−right ${s.glow>0?"+":""}${s.glow}</span></div>`).join("")}
+function hpoll(){fetch("/admin/snapshot").then(r=>r.json()).then(hshow).catch(()=>{}).finally(()=>setTimeout(hpoll,2000))}
+poll();next();spoll();hpoll();
 </script></body></html>)HTML";
