@@ -1802,7 +1802,9 @@ void applyCameraTuning() {
   // sensors the real gain, in 1/16 steps (max 1023 = ~64x).
   int gi = 0; while (gi < 6 && (2 << gi) < camGainX) gi++;
   bool realGain = s->id.PID == 0x5640 || s->id.PID == 0x3660;
-  int ceiling = realGain ? min((on ? camGainX : 8) * 16, 1023) : (on ? gi : 2);
+  // Gain is exposure, not a color filter: keep it in raw mode too, so the
+  // /live "raw" toggle shows only what brightness/contrast/saturation/ae do.
+  int ceiling = realGain ? min(camGainX * 16, 1023) : (on ? gi : 2);
   s->set_gainceiling(s, (gainceiling_t)ceiling);
   s->set_whitebal(s, 1); s->set_awb_gain(s, 1); s->set_wb_mode(s, 0);
   s->set_raw_gma(s, 1); s->set_lenc(s, 1);

@@ -29,7 +29,8 @@ code{background:#20242c;padding:8px;border-radius:6px;display:block;font-size:12
 <div class="bar"><span id="t" class="pill off">-</span><span id="r" class="pill off">-</span>
 <span class="k" id="g">-</span><span class="k" id="fps"></span></div>
 <div id="s"></div>
-<div class="bar"><button id="bv">Flip upside down</button><button id="bh">Mirror left/right</button></div>
+<div class="bar"><button id="braw">Show raw</button><button id="bv">Flip upside down</button><button id="bh">Mirror left/right</button></div>
+<div class="k" id="rawk"></div>
 <div class="k">Copy into capsure_fw.ino once it looks right:</div><code id="c"></code>
 <h2>Speed</h2>
 <div class="grid" id="sp"></div>
@@ -48,12 +49,15 @@ l.innerHTML=`<span>${k=="ae"?"exposure":k=="gain"?"gain cap (x)":k}</span><input
 box.appendChild(l);const i=l.querySelector("input");
 i.oninput=()=>{document.getElementById("o_"+k).textContent=k=="gain"?gx(+i.value):i.value};
 i.onchange=()=>fetch(`/admin/camera?${k}=${k=="gain"?gx(+i.value):i.value}`).then(r=>r.json()).then(show)});
-function show(j){cur=j;F.forEach(([k])=>{const i=document.getElementById("i_"+k);
+function show(j){cur=j;
+const rb=document.getElementById("braw");rb.textContent=j.sensor?"Show raw":"Showing raw: tap to apply filters";rb.style.borderColor=j.sensor?"":"#f0a648";
+document.getElementById("rawk").textContent=j.sensor?"":"Raw: brightness, contrast, saturation and exposure are at 0 on the sensor (gain unchanged). Clips saved now are marked raw, so switch back before recording real footage.";F.forEach(([k])=>{const i=document.getElementById("i_"+k);
 if(document.activeElement!==i){i.value=k=="gain"?gi(j[k]):j[k];document.getElementById("o_"+k).textContent=j[k]}});
 const t=document.getElementById("t");t.textContent=j.table?"table":"no table";t.className="pill "+(j.table?"on":"off");
 const r=document.getElementById("r");r.textContent=j.recording?"recording":"paused";r.className="pill "+(j.recording?"on":"off");
 document.getElementById("g").textContent=`table colour ${j.green_pct.toFixed(1)}% (needs 10%)`;
 document.getElementById("c").textContent=`#define CAM_BRIGHTNESS     ${j.brightness}\n#define CAM_CONTRAST       ${j.contrast}\n#define CAM_SATURATION     ${j.saturation}\n#define CAM_AE_LEVEL       ${j.ae}\n#define CAM_GAIN_X         ${j.gain}\n#define CAM_VFLIP     ${j.vflip}\n#define CAM_HMIRROR   ${j.hmirror}`}
+document.getElementById("braw").onclick=()=>fetch(`/admin/camera?sensor=${cur.sensor?0:1}`).then(r=>r.json()).then(show);
 document.getElementById("bv").onclick=()=>fetch(`/admin/camera?vflip=${cur.vflip?0:1}`).then(r=>r.json()).then(show);
 document.getElementById("bh").onclick=()=>fetch(`/admin/camera?hmirror=${cur.hmirror?0:1}`).then(r=>r.json()).then(show);
 function poll(){fetch("/admin/camera").then(r=>r.json()).then(show).catch(()=>{}).finally(()=>setTimeout(poll,500))}
