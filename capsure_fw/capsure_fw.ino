@@ -1519,6 +1519,8 @@ static esp_err_t hSpeed(httpd_req_t *req) {
 
 static esp_err_t hLive(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
+  // The page changes with each firmware; without this, phones keep showing an old copy.
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, LIVE_HTML, sizeof(LIVE_HTML) - 1);
 }
 
