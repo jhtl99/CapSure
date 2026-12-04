@@ -22,7 +22,7 @@ button{cursor:pointer}button:disabled{opacity:.5}
 table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
 td,th{padding:5px 6px;border-bottom:1px solid #262b33;text-align:right}th{color:#9aa4af;font-weight:500}
 td:first-child,th:first-child{text-align:left}tr.best td{color:#4cc488}tr[data-i]{cursor:pointer}
-.tw{overflow-x:auto}
+.tw{overflow-x:auto}td img{width:112px;height:63px;object-fit:cover;border-radius:4px;display:block}
 code{background:#20242c;padding:8px;border-radius:6px;display:block;font-size:12px;overflow-x:auto;white-space:pre}
 </style></head><body><main>
 <img id="v" alt="camera">
@@ -32,6 +32,9 @@ code{background:#20242c;padding:8px;border-radius:6px;display:block;font-size:12
 <div class="bar"><button id="braw">Show raw</button><button id="bv">Flip upside down</button><button id="bh">Mirror left/right</button></div>
 <div class="k" id="rawk"></div>
 <div class="k">Copy into capsure_fw.ino once it looks right:</div><code id="c"></code>
+<h2>Picture quality sweep</h2>
+<div class="bar"><button id="qsw">Run quality sweep (~70 s)</button><span class="k" id="qswk">Keep the camera still on the table. Tries 18 gain / exposure / brightness combinations at your current speed settings and grabs a frame of each. Tap a row to use it.</span></div>
+<div class="tw"><table id="qres"></table></div>
 <h2>Speed</h2>
 <div class="grid" id="sp"></div>
 <div id="hint" class="k">-</div>
@@ -66,9 +69,9 @@ function next(){const im=new Image();im.onload=()=>{v.src=im.src;n++;
 if(Date.now()-t0>2000){document.getElementById("fps").textContent=(n*1000/(Date.now()-t0)).toFixed(1)+" fps";n=0;t0=Date.now()}
 setTimeout(next,150)};im.onerror=()=>setTimeout(next,1000);im.src="/api/preview?t="+Date.now()}
 // ---- Speed ----
-const S=[["xclk","XCLK (MHz)",[10,16,20,24]],["mul","PLL multiplier",160,252,4],["pclk","PCLK divider",2,8,1],["hts","line length (HTS)",1600,2644,4],
+const S=[["xclk","XCLK (MHz)",[10,16,20,24]],["mul","PLL multiplier",160,252,4],["pclk","PCLK divider",2,8,1],["hts","line length (HTS)",1600,2644,4],["vts","frame length (lines)",744,1400,4],
 ["maxexp","max exposure (lines)",300,1000,4],["band","flicker filter",[[0,"driver (50 Hz)"],[60,"60 Hz (US)"],[50,"50 Hz"],[-1,"off"]]],["q","JPEG quality",8,30,1]];
-const DEF={mul:200,pclk:4,maxexp:984,hts:2644};const key=k=>k=="hts"?"hts_set":k;const eff=(k,v)=>v||DEF[k]||v;
+const DEF={mul:200,pclk:4,maxexp:984,hts:2644,vts:744};const key=k=>k=="hts"?"hts_set":k=="vts"?"vts_set":k;const eff=(k,v)=>v||DEF[k]||v;
 const sbox=document.getElementById("ss");let sp={},sweeping=false;
 const setSpeed=q=>fetch("/admin/speed?"+q).then(r=>r.json()).then(showSpeed);
 S.forEach(([k,name,a,hi,st])=>{const l=document.createElement("label");let ctl;
@@ -82,15 +85,15 @@ function showSpeed(j){sp=j;S.forEach(([k])=>{const i=document.getElementById("j_
 i.value=eff(k,j[key(k)]);document.getElementById("p_"+k).textContent=i.tagName=="SELECT"?"":eff(k,j[key(k)])});
 const [sys,pc]=mhz(j);
 const st=[["sensor fps",j.sensor_fps.toFixed(1)],["recorded fps",j.recording?j.rec_fps.toFixed(1):"paused"],["frame size",j.frame_kb.toFixed(0)+" KB"],
-["brightness",j.luma+" / 255"],["exposure",j.ov5640?`${j.exposure} / ${j.vts} lines`:"n/a"],["gain",j.ov5640?j.gain_x.toFixed(1)+"x":"n/a"],
+["brightness",j.luma+" / 255"],["exposure",j.ov5640?`${j.exposure} / ${j.vts} lines`:"n/a"],["gain",j.ov5640?j.gain_x.toFixed(1)+"x":"n/a"],["contrast",j.contrast+""],["clipped white",(j.clip_pm/10).toFixed(1)+"%"],
 ["sensor clock",j.ov5640?sys.toFixed(0)+" MHz":"n/a"],["pixel clock",j.ov5640?pc.toFixed(1)+" MHz":"n/a"]];
 document.getElementById("sp").innerHTML=st.map(([a,b])=>`<div class="st"><span class="k">${a}</span><b>${b}</b></div>`).join("");
 let h;if(!j.ov5640)h=`Sensor PID 0x${j.pid.toString(16)} is not an OV5640: only XCLK and JPEG quality apply.`;
 else if(j.sensor_fps>=24.5)h="The sensor keeps up with 24 fps.";
-else if(j.exposure>=j.vts-8)h="Exposure is stretching frames: each frame is held open longer than its "+j.vts+" lines. Lower max exposure to "+j.vts+" or below, or add light.";
+else if(j.exposure>=j.vts-8)h="Exposure is stretching frames past "+j.vts+" lines and fps is under 24: shorten frame length or max exposure, or add light.";
 else h="Exposure fits in the frame, so frame timing is the limit: shorten the line length (HTS) or raise the PLL multiplier / XCLK.";
 document.getElementById("hint").textContent=h;
-document.getElementById("c2").textContent=`#define CAM_XCLK_HZ        ${j.xclk}000000\n#define CAM_PLL_MUL        ${j.mul}\n#define CAM_PCLK_DIV       ${j.pclk}\n#define CAM_HTS            ${j.hts_set}\n#define CAM_MAX_EXP        ${j.maxexp}\n#define CAM_BAND           ${j.band}\n#define CAM_JPEG_Q         ${j.q}`}
+document.getElementById("c2").textContent=`#define CAM_XCLK_HZ        ${j.xclk}000000\n#define CAM_PLL_MUL        ${j.mul}\n#define CAM_PCLK_DIV       ${j.pclk}\n#define CAM_HTS            ${j.hts_set}\n#define CAM_VTS            ${j.vts_set}\n#define CAM_MAX_EXP        ${j.maxexp}\n#define CAM_BAND           ${j.band}\n#define CAM_JPEG_Q         ${j.q}`}
 function spoll(){(sweeping?Promise.resolve():fetch("/admin/speed").then(r=>r.json()).then(showSpeed)).catch(()=>{}).finally(()=>setTimeout(spoll,1000))}
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let rows=[];
 const CLK=[{xclk:20,mul:200},{xclk:24,mul:200},{xclk:20,mul:240},{xclk:24,mul:220}],HTS=[2644,2200,1892];
@@ -108,5 +111,23 @@ document.getElementById("res").innerHTML=`<tr><th>XCLK / PLL</th><th>line</th><t
 rows.map((r,i)=>`<tr data-i="${i}" class="${r===good?"best":""}"><td>${r.c.xclk} MHz x${r.c.mul}</td><td>${r.e}</td>`+
 (r.j&&r.j.sensor_fps>1?`<td>${r.j.sensor_fps.toFixed(1)}</td><td>${r.j.luma}</td><td>${r.j.frame_kb.toFixed(0)}</td><td>${r.j.exposure} / ${r.j.vts}</td>`:`<td colspan="4">no frames</td>`)+`</tr>`).join("");
 document.querySelectorAll("#res tr[data-i]").forEach(t=>t.onclick=()=>{if(!sweeping)setSpeed(rows[+t.dataset.i].q)})}
+// ---- picture quality sweep: same speed, different exposure/gain/brightness ----
+let qrows=[];
+document.getElementById("qsw").onclick=async()=>{const b=document.getElementById("qsw");b.disabled=true;sweeping=true;
+const keep=`brightness=${cur.brightness}&ae=${cur.ae}&gain=${cur.gain}`;qrows.forEach(r=>r.img&&URL.revokeObjectURL(r.img));qrows=[];let n=0;
+const G=[8,16,32],A=[0,1,2],B=[0,1],tot=G.length*A.length*B.length;
+for(const g of G)for(const a of A)for(const br of B){n++;document.getElementById("qswk").textContent=`Testing ${n} of ${tot}...`;
+const q=`brightness=${br}&ae=${a}&gain=${g}`;const row={q,g,a,br,j:null,img:null};
+try{await fetch("/admin/camera?"+q);await wait(3000);row.j=await (await fetch("/admin/speed")).json();
+row.img=URL.createObjectURL(await (await fetch("/api/preview?t="+Date.now())).blob())}catch(_){}
+qrows.push(row);drawQ()}
+await fetch("/admin/camera?"+keep).then(r=>r.json()).then(show);sweeping=false;b.disabled=false;
+document.getElementById("qswk").textContent="Done, settings put back. Green = best score (brightness near middle, most contrast, little clipping, small frames, 24+ fps). Trust your eyes over the score: tap the row that looks best."};
+function qscore(j){if(!j||j.sensor_fps<24.5||j.frame_kb>140)return -1e9;return 100-Math.abs(j.luma-125)+1.5*j.contrast-0.5*j.clip_pm-0.3*j.frame_kb}
+function drawQ(){let best=null;qrows.forEach(r=>{r.s=qscore(r.j);if(r.s>-1e9&&(!best||r.s>best.s))best=r});
+document.getElementById("qres").innerHTML=`<tr><th>frame</th><th>gain</th><th>exp</th><th>bright</th><th>luma</th><th>contrast</th><th>clip</th><th>KB</th><th>fps</th></tr>`+
+qrows.map((r,i)=>`<tr data-q="${i}" class="${r===best?"best":""}"><td>${r.img?`<img src="${r.img}">`:"-"}</td><td>${r.g}x</td><td>${r.a}</td><td>${r.br}</td>`+
+(r.j?`<td>${r.j.luma}</td><td>${r.j.contrast}</td><td>${(r.j.clip_pm/10).toFixed(1)}%</td><td>${r.j.frame_kb.toFixed(0)}${r.j.frame_kb>140?" !":""}</td><td>${r.j.sensor_fps.toFixed(1)}</td>`:`<td colspan="5">no reading</td>`)+`</tr>`).join("");
+document.querySelectorAll("#qres tr[data-q]").forEach(t=>t.onclick=()=>{if(!sweeping)fetch("/admin/camera?"+qrows[+t.dataset.q].q).then(r=>r.json()).then(show)})}
 poll();next();spoll();
 </script></body></html>)HTML";

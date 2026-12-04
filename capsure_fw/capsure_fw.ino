@@ -121,7 +121,14 @@
                                        // so above that the sensor stretches frames in dim light (fewer fps)
 #define CAM_HTS            2200        // line length in sensor clocks; driver: 2644 at 1280x720. Shorter lines = shorter
                                        // frames = more fps at the same clock (Linux's OV5640 driver uses 1892 for 720p30)
-#define CAM_BAND           0           // flicker filter: 0 = driver (50 Hz), 60 = US mains lights, 50, -1 = off
+#define CAM_VTS            1040        // frame length in lines; driver: 744 at 1280x720. The sensor runs faster than the
+                                       // 24 fps we keep, so lengthen the frame (~27 fps at 1040, 35 us lines) and let
+                                       // exposure use it: more light per frame = less gain, less noise. Max exposure
+                                       // follows it (VTS - 8) unless CAM_MAX_EXP is set. With the 60 Hz filter on,
+                                       // exposure moves in 1/120 s steps, so 4 steps (33 ms, ~940 lines) is the most
+                                       // that fits under 24 fps; 1040 keeps that plus some fps margin.
+#define CAM_BAND           60          // flicker filter: 60 = US mains lights, 50, -1 = off, 0 = driver (50 Hz).
+                                       // Its step is worked out from the line time, so it stays right after clock changes.
 #define CAM_JPEG_Q         12          // JPEG quality 8..30: lower = sharper but bigger frames
 #define CC_EV              0.05f       // exposure, stops
 #define CC_TEMP            0.15f       // + warmer
@@ -199,11 +206,12 @@ int camGainX = CAM_GAIN_X;
 int camVflip = CAM_VFLIP, camHmirror = CAM_HMIRROR;
 // frame-rate settings (see CAM_PLL_MUL above) and what they achieve
 int camXclkMhz = CAM_XCLK_HZ / 1000000, camPllMul = CAM_PLL_MUL, camPclkDiv = CAM_PCLK_DIV;
-int camHts = CAM_HTS;
+int camHts = CAM_HTS, camVts = CAM_VTS;
 int camMaxExp = CAM_MAX_EXP, camBand = CAM_BAND, camJpegQ = CAM_JPEG_Q;
 bool isOV5640 = false;
 void applySpeed();
 volatile float rateSensorFps = 0, rateRecFps = 0, rateFrameKB = 0;   // over the last second
+volatile uint32_t detContrast = 0, detClipPm = 0, detDarkPm = 0;  // luma std dev; per mille >= 250 / <= 8
 volatile uint32_t detLuma = 0;                                        // mean brightness 0..255 of the last detector frame
 // Footage is only kept while the table is in view. Starts off: nothing is
 // recorded until the first green frame.
@@ -475,14 +483,16 @@ void detectTask(void *) {
     int64_t t0 = esp_timer_get_time();
     bool ok = JPG_TO_565(detBuf, detLen, det565, 3);                  // scale 3 = 1/8: 640x480 -> 80x60
     struct { uint32_t green, total; } c = {0, 0};
-    uint32_t lumaSum = 0;
+    uint32_t lumaSum = 0, clip = 0, dark = 0; uint64_t lumaSq = 0;
     if (ok) {
       uint8_t r, g, b;
       for (int i = 0; i < DET_W * DET_H; i++) {
         unpack565(det565 + 2 * i, r, g, b);
         if (!sensorColor) colorCorrect(r, g, b);             // sensor already did it otherwise
         if (isTableColor(r, g, b)) c.green++;            // 'green' = table cloth, green or blue
-        lumaSum += (r * 77 + g * 150 + b * 29) >> 8;
+        uint32_t y = (r * 77 + g * 150 + b * 29) >> 8;
+        lumaSum += y; lumaSq += y * y;
+        if (y >= 250) clip++; else if (y <= 8) dark++;
         c.total++;
       }
     }
@@ -491,6 +501,11 @@ void detectTask(void *) {
 
     uint32_t pm = c.green * 1000 / c.total;
     detLuma = lumaSum / c.total;
+    {
+      float m = (float)lumaSum / c.total, var = (float)lumaSq / c.total - m * m;
+      detContrast = (uint32_t)sqrtf(var > 0 ? var : 0);
+      detClipPm = clip * 1000 / c.total; detDarkPm = dark * 1000 / c.total;
+    }
     greenPermille = pm;
     detectChecks++;
     // Hysteresis: 10% to switch on, but once on, 7% is enough to count as
@@ -1454,6 +1469,7 @@ static esp_err_t hSpeed(httpd_req_t *req) {
   if ((v = queryInt(req, "mul", NONE)) != NONE) { camPllMul = v ? constrain(v, 100, 252) : 0; changed = true; }
   if ((v = queryInt(req, "pclk", NONE)) != NONE) { camPclkDiv = v ? constrain(v, 2, 16) : 0; changed = true; }
   if ((v = queryInt(req, "hts", NONE)) != NONE) { camHts = v ? constrain(v, 1600, 3200) : 0; changed = true; }
+  if ((v = queryInt(req, "vts", NONE)) != NONE) { camVts = v ? constrain(v, 744, 3000) : 0; changed = true; }
   if ((v = queryInt(req, "maxexp", NONE)) != NONE) { camMaxExp = v ? constrain(v, 100, 4000) : 0; changed = true; }
   if ((v = queryInt(req, "band", NONE)) != NONE) { camBand = (v == 50 || v == 60 || v == -1) ? v : 0; changed = true; }
   if ((v = queryInt(req, "q", NONE)) != NONE) { camJpegQ = constrain(v, 8, 30); changed = true; }
@@ -1466,12 +1482,13 @@ static esp_err_t hSpeed(httpd_req_t *req) {
     expo = s->get_reg(s, 0x3500, 0xFFFFFF) >> 4;              // lines
     gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;             // 16 = 1x
   }
-  char b[512];
-  snprintf(b, sizeof b, "{\"ov5640\":%s,\"pid\":%d,\"xclk\":%d,\"mul\":%d,\"pclk\":%d,\"hts_set\":%d,\"maxexp\":%d,\"band\":%d,\"q\":%d,"
+  char b[640];
+  snprintf(b, sizeof b, "{\"ov5640\":%s,\"pid\":%d,\"xclk\":%d,\"mul\":%d,\"pclk\":%d,\"hts_set\":%d,\"vts_set\":%d,\"maxexp\":%d,\"band\":%d,\"q\":%d,"
            "\"sensor_fps\":%.1f,\"rec_fps\":%.1f,\"frame_kb\":%.1f,\"luma\":%lu,\"hts\":%d,\"vts\":%d,\"exposure\":%d,"
-           "\"gain_x\":%.1f,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
-           isOV5640 ? "true" : "false", s ? s->id.PID : 0, camXclkMhz, camPllMul, camPclkDiv, camHts, camMaxExp, camBand, camJpegQ,
+           "\"gain_x\":%.1f,\"contrast\":%lu,\"clip_pm\":%lu,\"dark_pm\":%lu,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
+           isOV5640 ? "true" : "false", s ? s->id.PID : 0, camXclkMhz, camPllMul, camPclkDiv, camHts, camVts, camMaxExp, camBand, camJpegQ,
            rateSensorFps, rateRecFps, rateFrameKB, (unsigned long)detLuma, hts, vts, expo, gain / 16.0f,
+           (unsigned long)detContrast, (unsigned long)detClipPm, (unsigned long)detDarkPm,
            (unsigned long)dropped, recordingActive ? "true" : "false", tableDetected ? "true" : "false");
   return sendJson(req, 200, String(b));
 }
@@ -1824,18 +1841,31 @@ void applySpeed() {
   if (isOV5640) {
     // Same call the driver makes for JPEG at 1280x720, with our multiplier and divider.
     s->set_pll(s, 0, camPllMul ? camPllMul : 200, 4, 0, 2, 2, 1, camPclkDiv ? camPclkDiv : 4);
-    s->set_reg(s, 0x380C, 0xFFFF, camHts ? camHts : 2644);    // line length (HTS)
-    int me = camMaxExp ? camMaxExp : 984;
+    int hts = camHts ? camHts : 2644;
+    s->set_reg(s, 0x380C, 0xFFFF, hts);                       // line length (HTS)
+    s->set_reg(s, 0x380E, 0xFFFF, camVts ? camVts : 744);    // frame length (VTS); driver: 744
+    int me = camMaxExp ? camMaxExp : camVts ? camVts - 8 : 984;
     s->set_reg(s, 0x3A02, 0xFFFF, me);                        // max exposure, 60 Hz mode
     s->set_reg(s, 0x3A14, 0xFFFF, me);                        // max exposure, 50 Hz mode
+    // Flicker filter: exposure moves in whole flicker periods (1/120 s for
+    // 60 Hz mains). The driver's steps (246 / 295 lines) assume its own clocks,
+    // so work them out from our line time. Sensor clock = xclk * mul / 80 MHz
+    // (driver formula; matched the measured 35 us lines at 20 MHz x240, HTS 2200).
+    float lineUs = hts / (camXclkMhz * (float)(camPllMul ? camPllMul : 200) / 80.0f);
+    int step60 = (int)(8333.0f / lineUs), step50 = (int)(10000.0f / lineUs);
+    s->set_reg(s, 0x3A0A, 0xFFFF, step60);                    // 60 Hz band step, lines
+    s->set_reg(s, 0x3A08, 0xFFFF, step50);                    // 50 Hz band step, lines
+    s->set_reg(s, 0x3A0D, 0xFF, max(1, me / step60));         // bands that fit in max exposure
+    s->set_reg(s, 0x3A0E, 0xFF, max(1, me / step50));
     if (camBand == -1) s->set_reg(s, 0x3A00, 0x20, 0x00);     // banding filter off
     else {
       s->set_reg(s, 0x3A00, 0x20, 0x20);
-      s->set_reg(s, 0x3C00, 0x04, camBand == 60 ? 0x00 : 0x04);   // bit 2: 50 Hz
+      s->set_reg(s, 0x3C00, 0x04, camBand == 50 ? 0x04 : camBand == 60 ? 0x00 : 0x04);   // bit 2: 50 Hz
     }
   }
-  Serial.printf("camera speed: xclk %d MHz, pll x%d, pclk /%d, line %d, max exposure %d lines, band %d, jpeg q %d%s\n",
-                camXclkMhz, camPllMul ? camPllMul : 200, camPclkDiv ? camPclkDiv : 4, camHts ? camHts : 2644, camMaxExp ? camMaxExp : 984,
+  Serial.printf("camera speed: xclk %d MHz, pll x%d, pclk /%d, line %d, frame %d lines, max exposure %d lines, band %d, jpeg q %d%s\n",
+                camXclkMhz, camPllMul ? camPllMul : 200, camPclkDiv ? camPclkDiv : 4, camHts ? camHts : 2644, camVts ? camVts : 744,
+                camMaxExp ? camMaxExp : camVts ? camVts - 8 : 984,
                 camBand, camJpegQ, isOV5640 ? "" : " (not an OV5640: only xclk and q apply)");
 }
 
