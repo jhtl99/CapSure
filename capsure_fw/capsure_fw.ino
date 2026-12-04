@@ -157,8 +157,12 @@
                                        // recorder 1 + download workers 4 + indexing/thumb/ack/sum 2-3
 
 #define TARGET_FPS    24               // design choice; the sensor free-runs at ~60 at VGA
-#define CAM_VFLIP     0                // OV5640 module (12/3): 1 came out upside down. OV3660 needed 1.
-#define CAM_HMIRROR   0                // 1 if text reads backwards. Both can be toggled live on /live.
+// Orientation depends on the module, so it's picked by the sensor found at
+// boot. Toggle live on /live (Flip / Mirror) and copy the values back.
+#define CAM_VFLIP     0                // OV5640 (12/3, set on /live)
+#define CAM_HMIRROR   1
+#define CAM_VFLIP_OV3660    1          // OV3660: known good from November
+#define CAM_HMIRROR_OV3660  0
 // Recording resolution. OV3660 on our board (max 2048x1536). 1280x720 JPEGs
 // are ~3x the size of 640x480 ones (~1.7 MB/s at 24 fps): fine for the SD
 // card, slower to transfer. Keep CLIP_W/CLIP_H in step with CAM_FRAMESIZE.
@@ -241,6 +245,7 @@ uint8_t *snap565 = nullptr;
 void camCool(); void takeSnapshot(); void camResume();
 int camMaxExp = CAM_MAX_EXP, camBand = CAM_BAND, camJpegQ = CAM_JPEG_Q;
 bool isOV5640 = false;
+bool hasStandby = false;                           // OV5640/OV3660: software standby via 0x3008 (heat test)
 void applySpeed();
 volatile float rateSensorFps = 0, rateRecFps = 0, rateFrameKB = 0;   // over the last second
 volatile uint32_t detContrast = 0, detClipPm = 0, detDarkPm = 0;  // luma std dev; per mille >= 250 / <= 8
@@ -1970,14 +1975,14 @@ void camCool() {
   camStandby = true;
   vTaskDelay(pdMS_TO_TICKS(100));                          // let the camera task stop grabbing
   sensor_t *s = esp_camera_sensor_get();
-  if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x42);
+  if (s && hasStandby) s->set_reg(s, 0x3008, 0xFF, 0x42);
   standbySinceMs = millis();
   Serial.printf(">>> heat test: camera OFF to cool (chip %.1f C). 'p' = snapshot, 'r' = resume.\n", chipTempC);
 }
 
 void camWake() {
   sensor_t *s = esp_camera_sensor_get();
-  if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x02);
+  if (s && hasStandby) s->set_reg(s, 0x3008, 0xFF, 0x02);
   camStandby = false;
 }
 
@@ -2008,13 +2013,13 @@ void finishSnapshot() {
   sn.atMs = millis(); sn.luma = 0; sn.glow = 0;
   sensor_t *s = esp_camera_sensor_get();
   sn.gainX = 0; sn.expo = 0;
-  if (s && isOV5640) {
+  if (s && hasStandby) {                                   // same AEC registers on both
     sn.gainX = (s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF) / 16.0f;
     sn.expo = s->get_reg(s, 0x3500, 0xFFFFFF) >> 4;
   }
   if (snapCooled) {                                        // back to cooling right away
     camStandby = true;
-    if (s && isOV5640) s->set_reg(s, 0x3008, 0xFF, 0x42);
+    if (s && hasStandby) s->set_reg(s, 0x3008, 0xFF, 0x42);
   }
   if (snap565 && JPG_TO_565(sn.buf, sn.len, snap565, 3)) { // brightness and left-right glow, like the detector
     uint32_t sum = 0, l = 0, r = 0, ln = 0;
@@ -2101,9 +2106,11 @@ void setup() {
   // Mounted upside down: rotate 180 degrees on the sensor (free; also fixes
   // preview, thumbnails and the detector). If text looks mirrored afterwards,
   // set CAM_HMIRROR to 0.
+  isOV5640 = s->id.PID == 0x5640;
+  hasStandby = isOV5640 || s->id.PID == 0x3660;
+  if (s->id.PID == 0x3660) { camVflip = CAM_VFLIP_OV3660; camHmirror = CAM_HMIRROR_OV3660; }
   s->set_vflip(s, camVflip);
   s->set_hmirror(s, camHmirror);
-  isOV5640 = s->id.PID == 0x5640;
   applyCameraTuning();
   applySpeed();
 
