@@ -8,7 +8,7 @@ import { IntegrityError } from '../device/transfer';
 import { InvalidAddressError } from '../device/validate';
 
 export const SWITCH_HINT =
-  'Make sure the hat is powered on, then join the CapSure-5678 network in Wi-Fi settings.';
+  'Make sure the hat is powered on, then join the CapSure-1234 network in Wi-Fi settings.';
 
 export function describeError(e: unknown): string {
   if (e instanceof DeviceUnreachableError) {

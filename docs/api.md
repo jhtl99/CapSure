@@ -15,9 +15,9 @@ The device hosts its own Wi-Fi network (SoftAP). The phone joins it to pull clip
 
 | Property | Value |
 |---|---|
-| SSID | `CapSure-XXXX` (XXXX = last 4 hex of MAC) |
+| SSID | `CapSure-1234` |
 | Security | WPA2-PSK |
-| Password | `capsure2026` (dev default; provisioned later) |
+| Password | `capsure123` |
 | Device IP | `192.168.4.1` |
 | Base URL | `http://192.168.4.1` |
 | Port | 80 |
@@ -27,11 +27,9 @@ night. There is no router there. SoftAP also means zero configuration at demo ti
 Trade studies for this and the other components are in
 [`design-decisions.md`](./design-decisions.md), which overrides the proposal.
 
-**Radio duty cycle:** the AP follows a latching switch. Switch on means the AP is
-up. Switch off means the radio is powered down. The save button does not change
-the radio. This is a large part of the 2-hour battery budget. The app must
-therefore tolerate the device being unreachable and tell the user to turn the
-Wi-Fi switch on rather than silently retrying.
+**Radio duty cycle:** GPIO2 is permanently wired to ground, so the AP starts when
+the system is powered and remains up. The save button does not change the radio.
+The app should tell the user to check system power if the device is unreachable.
 
 **Single client.** The device accepts one HTTP client at a time. A second concurrent
 client may receive `503`.
@@ -284,3 +282,4 @@ Bluetooth is not on the table: BLE moves 20-50 KB/s, which puts a 24 MB clip at
 |---|---|---|
 | 1 | 2026-09-21 | Initial contract |
 | 1 | 2026-09-25 | Link layer: AP follows the Wi-Fi switch. HTTP API unchanged, so `api_version` stays 1. |
+| 1 | 2026-12-05 | Hardware update: GPIO2 is strapped low, so `CapSure-1234` starts with system power. HTTP API unchanged. |

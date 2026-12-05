@@ -54,17 +54,18 @@
 // Pin assignments (see the team's pin table)
 #define SAVE_PIN      D0               // GPIO1: momentary button to GND, pull-up, LOW = pressed
 #define LED_PIN       D4               // GPIO5: recording LED, ON while camera + mic are running
-#define WIFI_SW_PIN   D1               // GPIO2: maintained switch to GND, pull-up, LOW = Wi-Fi ON
+#define WIFI_SW_PIN   D1               // GPIO2: permanently wired to GND, LOW = Wi-Fi ON
 #define SHUTDOWN_PIN  D3               // GPIO4: reserved, input from power control (polarity TBD, Clarence)
 #define PWR_HOLD_PIN  D5               // GPIO6: reserved, output to power control (polarity TBD, Clarence)
 // Both power-control pins are deliberately left unconfigured until the circuit
 // and polarity are confirmed: driving PWR_HOLD the wrong way could cut power mid-write.
 
-#define WIFI_SWITCH_ENABLED 1          // 0 = ignore D1 and keep the AP up (no switch wired)
+#define LED_ENABLED         1          // external recording LED is installed
+#define WIFI_SWITCH_ENABLED 1          // read the D1 ground strap; there is no physical switch
 #define ENABLE_WEB8080      0          // Arduino WebServer on :8080, only for the server comparison (~40 KB RAM)
 
 // ---- pool table detection: >= GREEN_ON_PCT of the frame is green -> table ----
-#define DETECT_PERIOD_MS   200         // 5 checks per second
+#define DETECT_PERIOD_MS   500         // 2 checks/s; JPEG decoding heats the ESP and detection is advisory
 #define GREEN_ON_PCT       10          // spec: at least 10% of the frame
 #define GREEN_OFF_PCT      7           // must drop below this to switch off (hysteresis)
 #define TABLE_LOST_MS      1000        // no green for longer than this -> stop recording
@@ -97,14 +98,13 @@
 // values here. SENSOR_COLOR 0: raw sensor output, corrected in software by the
 // detector (CC_* below) and by caps2mp4.py.
 #define SENSOR_COLOR       1
-// Tuned 11/10 in the pool room with /live (dim, warm overhead lights): the
-// table reads ~32% table colour. The earlier brightness -2 / gain cap 8x
-// crushed this room to near black.
-#define CAM_BRIGHTNESS     2           // -2..2; 2 is the sensor's maximum
-#define CAM_CONTRAST       1
-#define CAM_SATURATION     2
-#define CAM_AE_LEVEL       2           // -2..2; 2 is the sensor's maximum
-#define CAM_GAIN_X         32          // gain ceiling: 2, 4, 8, 16, 32, 64 or 128 (more = brighter + noisier).
+// Start the OV5640 from neutral ISP settings. The previous +2 brightness,
+// +2 saturation and +2 AE target produced a bright, flat image as it warmed.
+#define CAM_BRIGHTNESS     0           // -2..2
+#define CAM_CONTRAST       0
+#define CAM_SATURATION     0
+#define CAM_AE_LEVEL       0           // AE target bias, not a manual shutter
+#define CAM_GAIN_X         16          // gain ceiling: 2, 4, 8, 16, 32, 64 or 128 (more = brighter + noisier).
                                        // 64x (128 on the OV5640) gave grainy frames over 180 KB -> FB-OVF drops
 // Sensor clock. 10 MHz brightened 640x480 on the assumption of a ~60 fps
 // sensor, but at 1280x720 the OV3660 then only managed ~9 fps (measured 11/10).
@@ -115,29 +115,26 @@
 // block it prints here. 0 = keep the camera driver's own value. OV5640 only,
 // except CAM_JPEG_Q. Sweep 11/23 (pool room): 20 MHz, x240, HTS 2200 gave
 // 32.7 sensor fps, vs 14.6 with the driver's 2644-clock lines.
-#define CAM_PLL_MUL        180         // sensor PLL multiplier; driver: 200. Higher = faster sensor clock = more fps but
+#define CAM_PLL_MUL        168         // sensor PLL multiplier; driver: 200. Higher = faster sensor clock = more fps but
                                        // more heat. 240 gave 33 fps, but a hot OV5640 glows bright on one side of the
-                                       // frame (12/3). 180 still gives ~28 fps with 744-line frames and a full 33 ms
-                                       // exposure, and runs the sensor 25% cooler.
+                                       // frame. 168 keeps a little margin above 24 fps while reducing heat.
 #define CAM_PCLK_DIV       0           // pixel-clock divider; driver: 4. Lower = faster output to the ESP
-#define CAM_MAX_EXP        0           // longest exposure, in sensor lines; driver: 984. A 1280x720 frame is 744 lines,
-                                       // so above that the sensor stretches frames in dim light (fewer fps)
+#define CAM_MAX_EXP        680         // four 1/120 s bands; fits inside the 744-line frame
 #define CAM_HTS            2200        // line length in sensor clocks; driver: 2644 at 1280x720. Shorter lines = shorter
                                        // frames = more fps at the same clock (Linux's OV5640 driver uses 1892 for 720p30)
 #define CAM_VTS            0           // frame length in lines; 0 = driver's 744 at 1280x720. Longer frames give exposure
                                        // more time but fewer fps; max exposure follows it (VTS - 8) unless CAM_MAX_EXP is
                                        // set. With the 60 Hz filter on, exposure moves in 1/120 s steps, so 4 steps
                                        // (33 ms) is the most that fits under 24 fps. Rather than a fast clock plus long
-                                       // frames (hot), we now slow the clock (CAM_PLL_MUL 180) so 744 lines already
-                                       // last ~35 ms: same light, same ~28 fps, less heat.
+                                       // frames (hot), we slow the clock while retaining margin for 24 fps.
 // Thermal throttle. A hot OV5640 adds a bright glow on one side of the image.
 // The camera has no thermometer we can read, so the ESP32-S3's own die
 // temperature (same board, same heat) is the proxy. Above THERM_HOT_C the
 // sensor clock drops to THERM_PLL_MUL (~24-25 fps, cooler) and Wi-Fi transmit
 // power drops; below THERM_COOL_C it goes back. Watch "chip temp" on /live and
 // in the serial status line, and tune these to where the glow appears.
-#define THERM_HOT_C        68
-#define THERM_COOL_C       60
+#define THERM_HOT_C        62
+#define THERM_COOL_C       56
 #define THERM_PLL_MUL      160
 #define CAM_BAND           60          // flicker filter: 60 = US mains lights, 50, -1 = off, 0 = driver (50 Hz).
                                        // Its step is worked out from the line time, so it stays right after clock changes.
@@ -478,13 +475,13 @@ bool calibrateDecoder() {
   return true;
 }
 
-// Turn recording (and the LED) on or off. Only the detector and the 'd'
-// command call this.
+// Turn recording (and the optional LED) on or off. Only the detector and the
+// 'd' command call this.
 void setRecording(bool on, const char *why) {
   if (recordingActive == on) return;
   recordingActive = on;
-  digitalWrite(LED_PIN, on ? HIGH : LOW);
-  Serial.printf(">>> %s: %s\n", on ? "RECORDING" : "PAUSED, LED off", why);
+  if (LED_ENABLED) digitalWrite(LED_PIN, on ? HIGH : LOW);
+  Serial.printf(">>> %s: %s\n", on ? "RECORDING" : "PAUSED", why);
 }
 
 void detectTask(void *) {
@@ -1493,19 +1490,20 @@ static esp_err_t hSpeed(httpd_req_t *req) {
   if ((v = queryInt(req, "q", NONE)) != NONE) { camJpegQ = constrain(v, 8, 30); changed = true; }
   if (changed) applySpeed();
   sensor_t *s = esp_camera_sensor_get();
-  int hts = 0, vts = 0, expo = 0, gain = 0;
+  int hts = 0, vts = 0, expo = 0, gain = 0, drive = 0;
   if (s && isOV5640) {                                        // what the sensor is actually doing
     hts = s->get_reg(s, 0x380C, 0xFFFF);
     vts = s->get_reg(s, 0x380E, 0xFFFF);
     expo = s->get_reg(s, 0x3500, 0xFFFFFF) >> 4;              // lines
     gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;             // 16 = 1x
+    drive = ((s->get_reg(s, 0x302C, 0xFF) >> 6) & 3) + 1;     // 00=1x ... 11=4x
   }
   char b[640];
   snprintf(b, sizeof b, "{\"ov5640\":%s,\"pid\":%d,\"xclk\":%d,\"mul\":%d,\"pclk\":%d,\"hts_set\":%d,\"vts_set\":%d,\"maxexp\":%d,\"band\":%d,\"q\":%d,"
            "\"sensor_fps\":%.1f,\"rec_fps\":%.1f,\"frame_kb\":%.1f,\"luma\":%lu,\"hts\":%d,\"vts\":%d,\"exposure\":%d,"
-           "\"gain_x\":%.1f,\"contrast\":%lu,\"clip_pm\":%lu,\"dark_pm\":%lu,\"temp_c\":%.1f,\"throttled\":%s,\"edge_glow\":%ld,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
+           "\"gain_x\":%.1f,\"drive_x\":%d,\"contrast\":%lu,\"clip_pm\":%lu,\"dark_pm\":%lu,\"temp_c\":%.1f,\"throttled\":%s,\"edge_glow\":%ld,\"dropped\":%lu,\"recording\":%s,\"table\":%s}",
            isOV5640 ? "true" : "false", s ? s->id.PID : 0, camXclkMhz, camPllMul, camPclkDiv, camHts, camVts, camMaxExp, camBand, camJpegQ,
-           rateSensorFps, rateRecFps, rateFrameKB, (unsigned long)detLuma, hts, vts, expo, gain / 16.0f,
+           rateSensorFps, rateRecFps, rateFrameKB, (unsigned long)detLuma, hts, vts, expo, gain / 16.0f, drive,
            (unsigned long)detContrast, (unsigned long)detClipPm, (unsigned long)detDarkPm,
            chipTempC, thermalLevel ? "true" : "false", (long)detEdgeGlow,
            (unsigned long)dropped, recordingActive ? "true" : "false", tableDetected ? "true" : "false");
@@ -1746,14 +1744,16 @@ void printNetConfig() {
   Serial.println("------------------------------");
 }
 
-// AP follows the Wi-Fi switch. Servers start the first time the AP comes up
-// and stay registered after; turning the radio off just stops the AP.
+// With a switch, the AP follows it. Without one, setup starts the AP and the
+// loop leaves it up. Servers start the first time the AP comes up.
 bool apOn = false, serversStarted = false;
 
 void apStart() {
   WiFi.mode(WIFI_AP);
   applyRadio(reqChannel, reqBw);
-  WiFi.setTxPower(thermalLevel ? WIFI_POWER_8_5dBm : WIFI_POWER_19_5dBm);
+  // The phone is normally nearby. Low TX power keeps the ESP from conducting
+  // unnecessary heat into the adjacent camera module.
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   Serial.print(">>> Wi-Fi ON, AP up, IP: "); Serial.println(WiFi.softAPIP());
   if (!serversStarted) { startApi(); if (ENABLE_WEB8080) startWeb(); serversStarted = true; }
   apOn = true;
@@ -1802,9 +1802,9 @@ void safeShutdown() {
   if (apOn) apStop();
   Serial.println("    4/5 servers and Wi-Fi off");
 
-  // 5. Card unmounted, LED off.
+  // 5. Card unmounted, optional LED off.
   SD.end();
-  digitalWrite(LED_PIN, LOW);
+  if (LED_ENABLED) digitalWrite(LED_PIN, LOW);
   Serial.println("    5/5 SD card unmounted");
 
   // Deep sleep: nothing runs. The save button (D0 = GPIO1, an RTC pin) wakes
@@ -1897,9 +1897,9 @@ void fail(const char *msg) { for (;;) { Serial.println(msg); delay(3000); } }
 
 void setup() {
   Serial.begin(115200); delay(2000);
-  pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW);
+  if (LED_ENABLED) { pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW); }
   pinMode(SAVE_PIN, INPUT_PULLUP);
-  pinMode(WIFI_SW_PIN, INPUT_PULLUP);
+  if (WIFI_SWITCH_ENABLED) pinMode(WIFI_SW_PIN, INPUT_PULLUP);
   // SHUTDOWN_PIN / PWR_HOLD_PIN: reserved, intentionally not configured yet
   crcInit();
   bootId = esp_random();
@@ -1962,6 +1962,15 @@ void setup() {
   s->set_vflip(s, camVflip);
   s->set_hmirror(s, camHmirror);
   isOV5640 = s->id.PID == 0x5640;
+  if (isOV5640) {
+    // Seeed's XIAO ESP32-S3 Sense heat fix. The OV5640 powers up with its
+    // parallel DVP pins at 4x drive, which wastes power on these short traces.
+    // Change only 0x302c[7:6] to 00 (1x drive); leave every other bit intact.
+    int rc = s->set_reg(s, 0x302C, 0xC0, 0x00);
+    int drive = ((s->get_reg(s, 0x302C, 0xFF) >> 6) & 3) + 1;
+    Serial.printf("OV5640 heat fix: I/O drive %dx (%s)\n", drive,
+                  rc == 0 && drive == 1 ? "OK" : "FAILED");
+  }
   applyCameraTuning();
   applySpeed();
 
@@ -1984,22 +1993,23 @@ void setup() {
   xTaskCreatePinnedToCore(detectTask, "detect", 8192, nullptr, 2, nullptr, 0);   // radio core, low priority
 
   attachInterrupt(digitalPinToInterrupt(SAVE_PIN), onSaveButton, FALLING);
-  digitalWrite(LED_PIN, recordingActive ? HIGH : LOW);
+  if (LED_ENABLED) digitalWrite(LED_PIN, recordingActive ? HIGH : LOW);
   if (TABLE_GATES_RECORDING) Serial.println("Waiting for the pool table: recording starts (LED on) when green fills >= 10% of the frame");
 
   if (wifiSwitchOn()) apStart();
-  else Serial.println("Wi-Fi switch is OFF (D1 high): AP stays down until D1 goes to GND");
+  else Serial.println("Wi-Fi enable pin is HIGH: check the D1-to-GND connection");
 
   printNetConfig();
   Serial.printf("free internal heap %u, free PSRAM %u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
-  Serial.printf("Pins: save button D0, LED D4, Wi-Fi switch D1 (%s)\n",
-                WIFI_SWITCH_ENABLED ? "LOW = on" : "ignored, AP always on");
+  Serial.printf("Pins: save button D0, LED D4 (%s), Wi-Fi enable D1 (%s)\n",
+                LED_ENABLED ? "enabled" : "disabled",
+                WIFI_SWITCH_ENABLED ? "LOW = on" : "disabled, AP always on");
   Serial.println("Recording. Serial: s = save, l = list clips, x = safe shutdown, b = button debug, d = detection on/off, h = heap, g = toggle per-check green output, t = table status");
 }
 
 void loop() {
-  // Stall detector: everything in loop() (button saves, LED, Wi-Fi switch,
+  // Stall detector: everything in loop() (button saves, LED, Wi-Fi enable pin,
   // status) waits while one iteration is stuck, so report long gaps.
   static uint32_t lastIter = 0, worstGap = 0;
   { uint32_t nowMs = millis(); if (lastIter && nowMs - lastIter > worstGap) worstGap = nowMs - lastIter; lastIter = nowMs; }
@@ -2025,8 +2035,8 @@ void loop() {
   // LED blinks without blocking: each blink flips the LED away from its
   // normal state (on = recording, off = paused) for 120 ms and back.
   static int blinkLeft = 0; static uint32_t blinkAt = 0;
-  if (ledFeedback) { blinkLeft += 2 * ledFeedback; ledFeedback = 0; }
-  if (blinkLeft > 0 && (int32_t)(millis() - blinkAt) >= 0) {
+  if (ledFeedback) { if (LED_ENABLED) blinkLeft += 2 * ledFeedback; ledFeedback = 0; }
+  if (LED_ENABLED && blinkLeft > 0 && (int32_t)(millis() - blinkAt) >= 0) {
     blinkLeft--;
     bool base = recordingActive;
     digitalWrite(LED_PIN, (blinkLeft % 2) ? !base : base);
@@ -2036,7 +2046,10 @@ void loop() {
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == 'x') safeShutdown();                           // does not return
-    if (ch == 's') requestSave(esp_timer_get_time());
+    if (ch == 's' || ch == 'S') {                           // serial save command; GPIO1 button remains active
+      requestSave(esp_timer_get_time());
+      ledFeedback = 1;
+    }
     if (ch == 'l') listReq = true;
     if (ch == 'b') { btnDebug = !btnDebug; Serial.printf("button debug %s (D0 = GPIO%d, now %s)\n", btnDebug ? "ON" : "OFF",
                                                        (int)SAVE_PIN, digitalRead(SAVE_PIN) == LOW ? "LOW" : "HIGH"); }
@@ -2055,9 +2068,9 @@ void loop() {
                                  (unsigned long)detectMs, (unsigned long)detectChecks);
   }
 
-  // Wi-Fi switch: act after 3 matching reads 50 ms apart (debounce)
+  // Monitor the hard-wired Wi-Fi enable pin after 3 matching reads 50 ms apart.
   static uint32_t lastSw = 0; static int swCount = 0;
-  if (millis() - lastSw >= 50) {
+  if (WIFI_SWITCH_ENABLED && millis() - lastSw >= 50) {
     lastSw = millis();
     bool on = wifiSwitchOn();
     if (on != apOn) { if (++swCount >= 3) { swCount = 0; on ? apStart() : apStop(); } }
@@ -2076,11 +2089,11 @@ void loop() {
     int want = chipTempC >= THERM_HOT_C ? 1 : chipTempC <= THERM_COOL_C ? 0 : thermalLevel;
     if (want != thermalLevel) {
       thermalLevel = want;
-      Serial.printf(">>> %s: chip %.1f C\n", want ? "HOT, throttling camera clock and Wi-Fi power" : "cooled down, full speed again", chipTempC);
+      Serial.printf(">>> %s: chip %.1f C\n", want ? "HOT, throttling camera clock" : "cooled down, full speed again", chipTempC);
       uint32_t a0 = millis();
       applySpeed();
       if (millis() - a0 > 100) Serial.printf("[slow] applySpeed took %lu ms\n", (unsigned long)(millis() - a0));
-      if (apOn) WiFi.setTxPower(want ? WIFI_POWER_8_5dBm : WIFI_POWER_19_5dBm);
+      if (apOn) WiFi.setTxPower(WIFI_POWER_8_5dBm);
     }
   }
 

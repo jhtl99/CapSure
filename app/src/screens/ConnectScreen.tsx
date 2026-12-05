@@ -113,7 +113,7 @@ export function ConnectScreen({
   }
 
   const steps = [
-    { title: 'Power on the hat', body: 'Its Wi-Fi network starts automatically; no Wi-Fi switch is required.' },
+    { title: 'Power on the hat', body: 'Its Wi-Fi network starts automatically because the Wi-Fi enable pin is wired on.' },
     { title: `Join “${HAT_NETWORK}” in Wi-Fi settings`, body: `Password ${HAT_PASSWORD}. If your phone warns that the network has no internet, stay connected.` },
     { title: 'Come back here', body: 'CapSure connects on its own as soon as the hat answers.' },
   ];
