@@ -159,23 +159,15 @@ network has no internet and does not need any.
 
 ---
 
-## 7. Radio control — a switch, not Bluetooth, not the save button
+## 7. Radio control — hard-wired enable, not a user switch
 
-**Choice.** A latching switch. Wi-Fi is on only while the switch is on. The
-save button does not touch the radio. While the switch is on, the access point
-runs and the phone can join. While it is off, the radio is powered down.
+**Current implementation.** GPIO2 is permanently wired to ground, so the
+`CapSure-1234` access point starts whenever the system is powered. There is no
+physical Wi-Fi switch. The save button does not change the radio.
 
-This replaces the proposal's plan that a save press wakes Wi-Fi for a few
-minutes, and it replaces a Bluetooth "doorbell" that would tell the hat to
-turn Wi-Fi on.
-
-**Why it meets the requirements.** Two hours and the forehead temperature both
-depend on the radio being off while the hat is worn. A save often happens in
-the moment; the transfer happens later, when the phone is already out. One
-switch makes that split obvious: flip it on, join `CapSure-XXXX`, download,
-flip it off. Firmware is a GPIO read. Leaving the switch on will miss the
-battery and heat targets — that is the point of a switch the wearer can see
-and turn off, not a radio that runs by itself.
+This makes setup predictable for testing and live preview. The tradeoff is that
+the always-on radio consumes more battery and contributes heat, so the firmware
+uses reduced Wi-Fi transmit power and system power is the radio's on/off control.
 
 **Rejected.**
 
@@ -187,11 +179,6 @@ and turn off, not a radio that runs by itself.
   needs a custom app build, a second protocol, and it has to go quiet before
   the Wi-Fi transfer because both radios share one antenna. It does not remove
   the Wi-Fi join.
-- **Always-on Wi-Fi.** Being merely visible costs on the order of 80–120 mA
-  extra, about 200 mAh over two hours, plus roughly 0.3–0.4 W of heat. A
-  larger cell can supply the charge (about 8–12 g more) and still fit under
-  100 g. It does not remove the heat, and a phone will not stay joined all
-  afternoon to a network that has no internet.
 - **The save button also starts Wi-Fi.** Couples an in-the-moment capture to
   the radio. If the wearer transfers later, they would need a second press
   anyway. The switch is that second control, and its state is visible.
@@ -202,7 +189,7 @@ and turn off, not a radio that runs by itself.
 
 **Choice.** One button, interrupt on GPIO. It marks the last 60 seconds as a
 kept clip and nothing else. One LED, on whenever recording is running, wired
-so the light tracks the camera rather than the Wi-Fi switch.
+so the light tracks the camera rather than the Wi-Fi connection.
 
 **Why it meets the requirements.** The capture action stays a single press.
 The light is the ethics requirement: on whenever the device is active,
@@ -219,7 +206,7 @@ off. A transfer of about 15 seconds is under 1 mAh. The cell is not sized to
 hold an access point up for the whole wear.
 
 **Why it meets the requirements.** Recording dominates the budget. Duty-cycling
-the radio with the switch is what makes two hours fit a small pack, and what
+reducing radio power is what helps two hours fit a small pack, and what
 keeps the extra tenths of a watt off the forehead. Clarence confirms the pack
 against measured current, including a run with the switch left on so we know
 how fast that failure is.

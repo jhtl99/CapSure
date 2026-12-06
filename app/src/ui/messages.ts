@@ -8,7 +8,7 @@ import { IntegrityError } from '../device/transfer';
 import { InvalidAddressError } from '../device/validate';
 
 export const SWITCH_HINT =
-  'Turn the Wi-Fi switch on the hat on, then join the CapSure-XXXX network in Wi-Fi settings.';
+  'Make sure the hat is powered on, then join the CapSure-1234 network in Wi-Fi settings.';
 
 export function describeError(e: unknown): string {
   if (e instanceof DeviceUnreachableError) {
@@ -47,7 +47,7 @@ export function describeDownloadError(e: unknown, fraction: number): string {
   if (e instanceof DeviceUnreachableError) {
     const pct = Math.round(fraction * 100);
     return (
-      `Stopped at ${pct}%. Move closer to the hat, check the Wi-Fi switch is on, ` +
+      `Stopped at ${pct}%. Move closer to the hat, make sure it is powered on, ` +
       'and tap to resume.'
     );
   }
