@@ -25,6 +25,11 @@ import type { TransferProgress } from './transfer';
 import type { ClipMeta } from './types';
 import { assertClipId } from './validate';
 
+/** `{id}_{bytes}`: see clipKey in store/library.ts for why not the id alone. */
+function fileStem(meta: Pick<ClipMeta, 'id' | 'bytes'>): string {
+  return `${assertClipId(meta.id)}_${meta.bytes}`;
+}
+
 export type DownloadProgressInfo = TransferProgress;
 
 export const CLIPS_DIR = 'clips';
@@ -42,21 +47,40 @@ function extension(meta: Pick<ClipMeta, 'format'>): string {
   return meta.format === 'mov' ? 'mov' : 'cap';
 }
 
-export function localClipFile(meta: Pick<ClipMeta, 'id' | 'format'>): File {
-  return new File(clipsDirectory(), `${assertClipId(meta.id)}.${extension(meta)}`);
+type FileMeta = Pick<ClipMeta, 'id' | 'bytes' | 'format'>;
+
+export function localClipFile(meta: FileMeta): File {
+  return new File(clipsDirectory(), `${fileStem(meta)}.${extension(meta)}`);
 }
 
-function partialClipFile(meta: Pick<ClipMeta, 'id' | 'format'>): File {
-  return new File(clipsDirectory(), `${assertClipId(meta.id)}.${extension(meta)}.part`);
+function partialClipFile(meta: FileMeta): File {
+  return new File(clipsDirectory(), `${fileStem(meta)}.${extension(meta)}.part`);
 }
 
-export function isDownloaded(meta: ClipMeta): boolean {
+/**
+ * Builds before the library named files `{id}.cap`. Move a finished one that
+ * matches this clip to its new name, so it is not downloaded twice.
+ */
+export function adoptLegacyFile(meta: FileMeta): boolean {
+  const legacy = new File(clipsDirectory(), `${assertClipId(meta.id)}.${extension(meta)}`);
+  if (!legacy.exists || legacy.size !== meta.bytes) return false;
+  const target = localClipFile(meta);
+  if (target.exists) return true;
+  try {
+    legacy.moveSync(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isDownloaded(meta: FileMeta): boolean {
   const file = localClipFile(meta);
   return file.exists && file.size === meta.bytes;
 }
 
 /** Fraction already on the phone from an interrupted download, or 0. */
-export function partialFraction(meta: ClipMeta): number {
+export function partialFraction(meta: FileMeta): number {
   const part = partialClipFile(meta);
   if (!part.exists || part.size > meta.bytes) return 0;
   return part.size / meta.bytes;
@@ -130,7 +154,7 @@ async function downloadVerified(
   await part.move(final);
 }
 
-export function deleteLocalClip(meta: Pick<ClipMeta, 'id' | 'format'>): void {
+export function deleteLocalClip(meta: FileMeta): void {
   for (const file of [localClipFile(meta), partialClipFile(meta)]) {
     if (file.exists) file.delete();
   }

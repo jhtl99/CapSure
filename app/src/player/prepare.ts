@@ -109,3 +109,15 @@ export function clearPrepared(clipId: string): void {
   const dir = new Directory(Paths.cache, 'prepared', clipId);
   if (dir.exists) dir.delete();
 }
+
+/** Bytes of unpacked frames and audio across all clips. */
+export function preparedCacheBytes(): number {
+  const dir = new Directory(Paths.cache, 'prepared');
+  return dir.exists ? dir.size ?? 0 : 0;
+}
+
+/** Drop every unpacked clip. Each one is rebuilt the next time it is opened. */
+export function clearAllPrepared(): void {
+  const dir = new Directory(Paths.cache, 'prepared');
+  if (dir.exists) dir.delete();
+}

@@ -12,16 +12,17 @@ import { Image } from 'expo-image';
 import { useAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { useVideoPlayer, VideoView } from 'expo-video';
 
-import { DeviceClient } from '../device/client';
 import { avDriftMs, frameIndexAt } from '../device/clip';
-import { isDownloaded, localClipFile, partialFraction, pullClip } from '../device/download';
-import type { ClipMeta } from '../device/types';
+import { localClipFile, partialFraction } from '../device/download';
+import { useConnection, useDownloads, useLibrary, useStores } from '../store/AppStore';
+import type { LibraryEntry } from '../store/library';
 import { prepareClip } from '../player/prepare';
+import { saveToPhotos } from '../player/saveToPhotos';
 import type { PreparedClip, PrepareProgress } from '../player/prepare';
 import { Banner, Button, Card, Progress, Row } from '../ui/components';
 import { ClipThumb } from '../ui/ClipThumb';
-import { describeDownloadError } from '../ui/messages';
-import { colors, formatDuration, formatWhen, radius, space, type } from '../ui/theme';
+import { colors, formatDuration, radius, space, type } from '../ui/theme';
+import { longWhen } from '../ui/when';
 
 const SWIPE_PX = 56;
 
@@ -29,23 +30,25 @@ const SWIPE_PX = 56;
 const scrubbing = { active: false };
 
 export function PlayerScreen({
-  client,
-  clips,
-  startId,
+  keys,
+  startKey,
   onBack,
 }: {
-  client: DeviceClient;
-  clips: ClipMeta[];
-  startId: string;
+  /** Clips in gallery order, for swiping. Read live from the library. */
+  keys: string[];
+  startKey: string;
   onBack: () => void;
 }) {
-  const initial = Math.max(0, clips.findIndex((c) => c.id === startId));
-  const [index, setIndex] = useState(initial);
+  const lib = useLibrary();
+  // Only clips still in the library; one removed meanwhile just drops out.
+  const list = keys.filter((k) => lib[k]);
+  const [currentKey, setCurrentKey] = useState(startKey);
   const [dragX, setDragX] = useState(0);
-  const indexRef = useRef(initial);
-  const clipsRef = useRef(clips);
+  const index = Math.max(0, list.indexOf(currentKey));
+  const indexRef = useRef(index);
+  const listRef = useRef(list);
   indexRef.current = index;
-  clipsRef.current = clips;
+  listRef.current = list;
 
   const pan = useRef(
     PanResponder.create({
@@ -54,23 +57,24 @@ export function PlayerScreen({
       onPanResponderMove: (_, g) => setDragX(g.dx),
       onPanResponderRelease: (_, g) => {
         const i = indexRef.current;
-        const list = clipsRef.current;
-        if (g.dx <= -SWIPE_PX && i < list.length - 1) setIndex(i + 1);
-        else if (g.dx >= SWIPE_PX && i > 0) setIndex(i - 1);
+        const l = listRef.current;
+        if (g.dx <= -SWIPE_PX && i < l.length - 1) setCurrentKey(l[i + 1]);
+        else if (g.dx >= SWIPE_PX && i > 0) setCurrentKey(l[i - 1]);
         setDragX(0);
       },
       onPanResponderTerminate: () => setDragX(0),
     })
   ).current;
 
-  const meta = clips[index];
-  const prev = index > 0 ? clips[index - 1] : undefined;
-  const next = index < clips.length - 1 ? clips[index + 1] : undefined;
-  if (!meta) {
+  const entry = list.length ? lib[list[index]] : undefined;
+  const prev = index > 0 ? lib[list[index - 1]] : undefined;
+  const next = index < list.length - 1 ? lib[list[index + 1]] : undefined;
+  if (!entry) {
     return (
       <View style={[styles.container, styles.center]}>
-        <Text style={type.dim} onPress={onBack}>
-          back to clips
+        <Text style={type.dim}>This clip was removed.</Text>
+        <Text style={[type.body, { color: colors.accent }]} onPress={onBack}>
+          Back to clips
         </Text>
       </View>
     );
@@ -82,22 +86,20 @@ export function PlayerScreen({
   return (
     <View style={styles.screen} {...pan.panHandlers}>
       <View style={{ flex: 1, transform: [{ translateX: dragX * 0.18 }] }}>
-        <ClipStage key={meta.id} client={client} meta={meta} onBack={onBack} />
+        <ClipStage key={entry.key} entry={entry} onBack={onBack} />
       </View>
 
       {prev || next ? (
         <View style={[styles.reel, { transform: [{ translateX: dragX * 0.35 }] }]}>
           <Neighbor
-            client={client}
-            meta={prev}
+            entry={prev}
             emphasize={!towardNext ? pull : 0}
-            onPress={prev ? () => setIndex(index - 1) : undefined}
+            onPress={prev ? () => setCurrentKey(prev.key) : undefined}
           />
           <Neighbor
-            client={client}
-            meta={next}
+            entry={next}
             emphasize={towardNext ? pull : 0}
-            onPress={next ? () => setIndex(index + 1) : undefined}
+            onPress={next ? () => setCurrentKey(next.key) : undefined}
           />
         </View>
       ) : null}
@@ -106,17 +108,16 @@ export function PlayerScreen({
 }
 
 function Neighbor({
-  client,
-  meta,
+  entry,
   emphasize,
   onPress,
 }: {
-  client: DeviceClient;
-  meta?: ClipMeta;
+  entry?: LibraryEntry;
   emphasize: number;
   onPress?: () => void;
 }) {
-  if (!meta || !onPress) {
+  const { client } = useConnection();
+  if (!entry || !onPress) {
     return <View style={styles.neighborSlot} />;
   }
   const scale = 0.94 + emphasize * 0.1;
@@ -125,79 +126,68 @@ function Neighbor({
       <View style={{ transform: [{ scale }], width: '100%' }}>
         <ClipThumb
           client={client}
-          clipId={meta.id}
-          durationMs={meta.duration_ms}
+          meta={entry.meta}
+          durationMs={entry.meta.duration_ms}
           style={styles.neighborThumb}
         />
       </View>
       <Text style={styles.neighborLabel} numberOfLines={1}>
-        {formatWhen(meta.created_unix_ms)}
+        {longWhen(entry)}
       </Text>
     </Pressable>
   );
 }
 
-function ClipStage({
-  client,
-  meta,
-  onBack,
-}: {
-  client: DeviceClient;
-  meta: ClipMeta;
-  onBack: () => void;
-}) {
-  const [downloadedId, setDownloadedId] = useState<string | null>(null);
-  const [fraction, setFraction] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const ready = downloadedId === meta.id || isDownloaded(meta);
+function ClipStage({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const { downloads } = useStores();
+  const { client, phase } = useConnection();
+  const job = useDownloads()[entry.key];
 
-  async function pull() {
-    setBusy(true);
-    setError(null);
-    let reached = partialFraction(meta);
-    setFraction(reached);
-    try {
-      await pullClip(client, meta, (p) => {
-        reached = p.fraction;
-        setFraction(p.fraction);
-      });
-      setDownloadedId(meta.id);
-    } catch (e) {
-      setError(describeDownloadError(e, reached));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (!ready) {
+  if (!entry.local) {
+    const busy = job?.state === 'active' || job?.state === 'queued';
+    const fraction = job ? job.fraction : partialFraction(entry.meta);
+    const canFetch = entry.onHat && phase === 'connected';
     return (
       <View style={styles.container}>
-        <TopBar meta={meta} onBack={onBack} />
-        <ClipThumb client={client} clipId={meta.id} style={styles.stage} />
-        <Text style={type.dim}>This shot is still on the hat. The picture above is the moment you pressed the button.</Text>
-        {busy ? <Progress fraction={fraction} /> : null}
-        {error ? <Banner tone="bad">{error}</Banner> : null}
+        <TopBar entry={entry} onBack={onBack} />
+        <ClipThumb client={client} meta={entry.meta} style={styles.stage} />
+        <Text style={type.dim}>
+          This shot is still on the hat. The picture above is the moment you pressed the button.
+        </Text>
+        {busy || fraction > 0 ? <Progress fraction={fraction} /> : null}
+        {job?.state === 'queued' ? <Text style={type.dim}>Waiting for another clip to finish.</Text> : null}
+        {job?.state === 'failed' && job.error ? (
+          <Banner tone={job.retryOnConnect ? 'warn' : 'bad'}>
+            {job.retryOnConnect ? 'Paused. It picks up again as soon as the hat is back.' : job.error}
+          </Banner>
+        ) : null}
+        {!canFetch && !busy ? (
+          <Banner tone="warn">
+            {entry.onHat ? 'Connect to the hat to download this clip.' : 'This clip is no longer on the hat.'}
+          </Banner>
+        ) : null}
         <Button
-          title={error || partialFraction(meta) > 0 ? 'Resume download' : 'Download'}
-          onPress={pull}
+          title={fraction > 0 ? 'Resume download' : 'Download'}
+          onPress={() => downloads.enqueue(entry.key)}
           busy={busy}
+          disabled={!canFetch}
         />
       </View>
     );
   }
 
-  if (meta.format === 'mov') {
-    return <MovPlayer meta={meta} onBack={onBack} />;
+  if (entry.meta.format === 'mov') {
+    return <MovPlayer entry={entry} onBack={onBack} />;
   }
-  return <CapPlayer meta={meta} onBack={onBack} />;
+  return <CapPlayer entry={entry} onBack={onBack} />;
 }
 
 /**
  * A QuickTime file downloaded from the mock. The phone already knows how to
  * play it, so this is the system player rather than the CAPS1 frame clock.
  */
-function MovPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
+function MovPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const meta = entry.meta;
   const file = localClipFile(meta);
   const player = useVideoPlayer(file.uri, (p) => {
     p.loop = false;
@@ -213,7 +203,7 @@ function MovPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      <TopBar meta={meta} onBack={onBack} />
+      <TopBar entry={entry} onBack={onBack} />
 
       <View style={[styles.stage, { aspectRatio: aspect }]}>
         <VideoView
@@ -223,6 +213,8 @@ function MovPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
           contentFit="contain"
         />
       </View>
+
+      <SaveToPhotos entry={entry} />
 
       <Card style={{ marginTop: space.md }}>
         <Text style={type.heading}>Clip detail</Text>
@@ -242,16 +234,47 @@ function MovPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
 }
 
 /** "‹ Clips" plus the shot's time, at the top of every player state. */
-function TopBar({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
+function TopBar({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
   return (
     <View style={styles.topBar}>
       <Pressable onPress={onBack} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back to clips">
         <Text style={styles.back}>‹ Clips</Text>
       </Pressable>
       <Text style={styles.topTitle} numberOfLines={1}>
-        {meta.created_unix_ms ? formatWhen(meta.created_unix_ms) : `Clip ${meta.id}`}
+        {longWhen(entry)}
       </Text>
       <View style={{ width: 56 }} />
+    </View>
+  );
+}
+
+/** "Save to Photos", with its own progress and result line. */
+function SaveToPhotos({ entry }: { entry: LibraryEntry }) {
+  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [error, setError] = useState<string | null>(null);
+
+  async function save() {
+    setState('saving');
+    setError(null);
+    try {
+      await saveToPhotos(entry);
+      setState('saved');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setState('idle');
+    }
+  }
+
+  return (
+    <View style={{ gap: space.xs }}>
+      <Button
+        title={state === 'saved' ? 'Saved to Photos ✓' : 'Save to Photos'}
+        variant="secondary"
+        onPress={save}
+        busy={state === 'saving'}
+        disabled={state === 'saved'}
+      />
+      {error ? <Banner tone="bad">{error}</Banner> : null}
     </View>
   );
 }
@@ -314,7 +337,8 @@ function Scrubber({ fraction, onSeek }: { fraction: number; onSeek: (f: number, 
  * and plays silently; stroke review is about the picture, and pitched-down
  * audio helps no one. Frame steps pause and move exactly one frame.
  */
-function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
+function CapPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const meta = entry.meta;
   const [prepared, setPrepared] = useState<PreparedClip | null>(null);
   const [progress, setProgress] = useState<PrepareProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -336,7 +360,7 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
     setAudioModeAsync({ playsInSilentMode: true }).catch(() => {
       /* not fatal: audio just respects the ringer switch */
     });
-    prepareClip(meta.id, localClipFile(meta), (p) => {
+    prepareClip(entry.key, localClipFile(meta), (p) => {
       if (!cancelled) setProgress(p);
     })
       .then((p) => {
@@ -348,7 +372,8 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [meta.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.key]);
 
   const showAt = (ms: number) => {
     if (!prepared) return;
@@ -441,10 +466,10 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
   if (error) {
     return (
       <ScrollView contentContainerStyle={styles.container}>
-        <TopBar meta={meta} onBack={onBack} />
+        <TopBar entry={entry} onBack={onBack} />
         <Banner tone="bad">{error}</Banner>
         <Text style={type.dim}>
-          This usually means the transfer was cut short. Long-press the clip in the gallery, remove it
+          This usually means the transfer was cut short. Long-press the clip in Clips, remove it
           from this phone, and download it again.
         </Text>
       </ScrollView>
@@ -454,7 +479,7 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
   if (!prepared) {
     return (
       <View style={[styles.container, { flex: 1 }]}>
-        <TopBar meta={meta} onBack={onBack} />
+        <TopBar entry={entry} onBack={onBack} />
         <View style={[styles.center, { gap: space.md }]}>
           <ActivityIndicator color={colors.accent} />
           <Text style={type.dim}>
@@ -476,7 +501,7 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      <TopBar meta={meta} onBack={onBack} />
+      <TopBar entry={entry} onBack={onBack} />
 
       <Pressable
         onPress={toggle}
@@ -538,6 +563,8 @@ function CapPlayer({ meta, onBack }: { meta: ClipMeta; onBack: () => void }) {
           </Pressable>
         ))}
       </View>
+
+      <SaveToPhotos entry={entry} />
 
       <Pressable onPress={() => setShowDetail((d) => !d)} style={styles.detailToggle}>
         <Text style={type.dim}>{showDetail ? 'Hide clip details ▴' : 'Clip details ▾'}</Text>

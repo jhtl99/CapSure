@@ -40,7 +40,14 @@
       "expo-audio",
       "expo-image",
       "expo-status-bar",
-      "expo-asset"
+      "expo-asset",
+      [
+        "expo-media-library",
+        {
+          "savePhotosPermission": "CapSure saves your clips to Photos.",
+          "isAccessMediaLocationEnabled": false
+        }
+      ]
     ]
   }
 }

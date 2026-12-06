@@ -1,54 +1,85 @@
 import { useState } from 'react';
-import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { CONNECT_TIMEOUT_MS, DEVICE_URL, MOCK_URL, REQUEST_TIMEOUT_MS } from '../config';
-import { DeviceClient } from '../device/client';
+import { DEVICE_URL, MOCK_URL } from '../config';
 import type { DeviceStatus } from '../device/types';
+import { useConnection, useDownloads, useLibrary, useStores } from '../store/AppStore';
+import { deleteAllFromHat } from '../store/hatActions';
+import { PhoneStorageCard } from '../ui/PhoneStorageCard';
 import { Banner, Button, Card, Row } from '../ui/components';
 import { describeError } from '../ui/messages';
-import { colors, space, type } from '../ui/theme';
+import { colors, formatBytes, space, type } from '../ui/theme';
 
 export function SettingsScreen({
-  client,
   status,
-  onConnected,
-  onDisconnect,
+  onOpenWifiTest,
 }: {
-  client: DeviceClient;
   status: DeviceStatus;
-  onConnected: (client: DeviceClient, status: DeviceStatus) => void;
-  onDisconnect: () => void;
+  onOpenWifiTest: () => void;
 }) {
-  const [draft, setDraft] = useState(client.baseUrl);
-  const [busy, setBusy] = useState(false);
+  const stores = useStores();
+  const { connection } = stores;
+  const { baseUrl } = useConnection();
+  const lib = useLibrary();
+  const jobs = useDownloads();
+  const [wipe, setWipe] = useState<{ done: number; total: number } | null>(null);
+  const [wipeMsg, setWipeMsg] = useState<string | null>(null);
+  const [draft, setDraft] = useState(baseUrl);
   const [error, setError] = useState<string | null>(null);
 
   const batteryTone =
     status.battery_pct > 40 ? 'good' : status.battery_pct > 15 ? 'warn' : 'bad';
+  const entries = Object.values(lib);
 
-  async function applyAddress() {
-    setBusy(true);
-    setError(null);
+  const onHat = entries.filter((e) => e.onHat);
+  const onlyOnHat = onHat.filter((e) => !e.local).length;
+  const downloading = Object.values(jobs).some((j) => j.state === 'active');
+
+  function confirmWipe() {
+    if (downloading) {
+      Alert.alert('A download is running', 'Wait for it to finish, then try again.');
+      return;
+    }
+    const lost =
+      onlyOnHat === 0
+        ? 'Every clip on it is already on this phone.'
+        : `${onlyOnHat} ${onlyOnHat === 1 ? 'clip is' : 'clips are'} not on this phone and will be gone for good.`;
+    Alert.alert('Delete all clips from the hat?', `${lost} Clips on this phone stay.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete all', style: 'destructive', onPress: () => void runWipe() },
+    ]);
+  }
+
+  async function runWipe() {
+    setWipeMsg(null);
+    setWipe({ done: 0, total: 0 });
     try {
-      const next = new DeviceClient({
-        baseUrl: draft,
-        timeoutMs: REQUEST_TIMEOUT_MS,
-      });
-      await next.getStatus({ timeoutMs: CONNECT_TIMEOUT_MS });
-      const synced = await next.setTime(Date.now());
-      setDraft(next.baseUrl);
-      onConnected(next, synced);
+      const r = await deleteAllFromHat(stores, (done, total) => setWipe({ done, total }));
+      setWipeMsg(
+        r.failed
+          ? `Deleted ${r.deleted}. ${r.failed} could not be deleted; try again.`
+          : `Deleted ${r.deleted} ${r.deleted === 1 ? 'clip' : 'clips'} from the hat.`
+      );
     } catch (e) {
-      setError(`${describeError(e)} The current device is still connected.`);
+      setWipeMsg(describeError(e));
     } finally {
-      setBusy(false);
+      setWipe(null);
+    }
+  }
+
+  function applyAddress() {
+    try {
+      connection.setBaseUrl(draft);
+      setError(null);
+    } catch (e) {
+      setError(describeError(e));
     }
   }
 
   return (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
-      <Text style={type.title}>Settings</Text>
-      <Text style={type.dim}>The device, and where the app looks for it.</Text>
+      <Text style={type.title}>Hat</Text>
+      <Text style={type.dim}>Connected. The hat, and where the app looks for it.</Text>
 
       <Card style={{ marginTop: space.lg }}>
         <Text style={type.heading}>Host address</Text>
@@ -74,7 +105,7 @@ export function SettingsScreen({
           </View>
         </View>
         {error ? <Banner tone="bad">{error}</Banner> : null}
-        <Button title="Use this address" onPress={applyAddress} busy={busy} />
+        <Button title="Use this address" onPress={applyAddress} disabled={draft === baseUrl} />
         <Text style={type.dim}>
           On a phone, use your laptop's LAN address and stay on the same Wi-Fi.
           localhost only works in a simulator.
@@ -98,6 +129,11 @@ export function SettingsScreen({
         <Row label="Battery" value={`${status.battery_pct}%`} tone={batteryTone} />
         <Row label="Buffer" value={`${status.buffer_seconds}s rolling`} />
         <Row label="Storage free" value={`${status.storage_free_mb} MB`} />
+        <Row
+          label="Clock"
+          value={status.clock_set ? 'Set from this phone' : 'Not set yet'}
+          tone={status.clock_set ? 'good' : 'warn'}
+        />
         <Row label="Firmware" value={status.fw_version} />
         <Row label="Uptime" value={`${status.uptime_s}s`} />
 
@@ -109,7 +145,28 @@ export function SettingsScreen({
         ) : null}
       </Card>
 
-      <Button title="Disconnect" variant="secondary" onPress={onDisconnect} />
+      <Card>
+        <Text style={type.heading}>Hat storage</Text>
+        <Row label="Clips on the hat" value={`${onHat.length} (${onlyOnHat} not on this phone)`} />
+        <Row label="Free" value={`${status.storage_free_mb} of ${status.storage_total_mb} MB`} />
+        {wipe ? (
+          <Text style={type.body}>{wipe.total ? `Deleting ${wipe.done} of ${wipe.total}…` : 'Checking the hat…'}</Text>
+        ) : wipeMsg ? (
+          <Text style={type.dim}>{wipeMsg}</Text>
+        ) : null}
+        <Button
+          title="Delete all clips from the hat"
+          variant="danger"
+          onPress={confirmWipe}
+          busy={!!wipe}
+          disabled={onHat.length === 0}
+        />
+      </Card>
+
+<PhoneStorageCard />
+
+      <Button title="Wi-Fi test" variant="secondary" onPress={onOpenWifiTest} />
+      <Button title="Disconnect" variant="secondary" onPress={() => connection.disconnect()} />
     </ScrollView>
   );
 }

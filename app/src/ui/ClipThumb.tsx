@@ -1,37 +1,48 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, View, ViewStyle } from 'react-native';
 import { Image } from 'expo-image';
 
 import type { DeviceClient } from '../device/client';
+import { useConnection } from '../store/AppStore';
 import { thumbUri } from '../device/thumbs';
+import type { ClipMeta } from '../device/types';
 import { colors, formatDuration } from './theme';
 
 /**
  * A clip's first frame, with the duration sitting on the picture.
  * Comes from the device's `/thumb` endpoint through the client's queue, so
- * this works before the clip has been downloaded.
+ * this works before the clip has been downloaded, and is kept on the phone
+ * afterwards.
  */
 export function ClipThumb({
   client,
-  clipId,
+  meta,
   durationMs,
   style,
 }: {
   client: DeviceClient;
-  clipId: string;
+  meta: Pick<ClipMeta, 'id' | 'bytes'>;
   durationMs?: number;
   style?: ViewStyle;
 }) {
   const [uri, setUri] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // Bumps on every (re)connection, so a thumbnail that could not load with
+  // the hat away gets one more try when it is back. A loaded one is left alone.
+  const { session } = useConnection();
+  const key = `${meta.id}_${meta.bytes}`;
+  const loaded = useRef<string | null>(null);
 
   useEffect(() => {
+    if (loaded.current === key) return;
     let cancelled = false;
     setUri(null);
     setFailed(false);
-    thumbUri(client, clipId)
+    thumbUri(client, meta)
       .then((u) => {
-        if (!cancelled) setUri(u);
+        if (cancelled) return;
+        loaded.current = key;
+        setUri(u);
       })
       .catch(() => {
         if (!cancelled) setFailed(true);
@@ -39,7 +50,8 @@ export function ClipThumb({
     return () => {
       cancelled = true;
     };
-  }, [client, clipId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, key, session]);
 
   return (
     <View style={[styles.frame, style]}>

@@ -12,9 +12,13 @@ rejoins, and it downloads N MB (default 8) four ways:
 After each one it asks the hat where the time went (/admin/last): reading the
 SD card vs waiting on the socket, plus any frames the recorder dropped.
 
+Each download can also be split into N byte ranges fetched at once (--parallel),
+the way the app downloads, and the hat's transmit power can be swept (--tx).
+
 Usage (only the Mac on CapSure-1234 -- disconnect your phone):
   python3 bench_sweep.py
   python3 bench_sweep.py --channels 1,6,11 --bw 20 --runs 3 --mb 8 --iface en0
+  python3 bench_sweep.py --channels 6 --tx 8,15,20 --parallel 1,2,4
 Results: table below, every run in bench_results.csv next to this file.
 """
 import argparse, csv, json, os, statistics, subprocess, sys, time, urllib.request
@@ -62,6 +66,39 @@ def curl(url, max_time, headers=()):
     return int(out[0]), int(float(out[1])), float(out[2])
 
 
+def curl_parallel(urls_headers, max_time):
+    """Run several curls at once. Returns (all_ok_codes, total_bytes, wall_seconds)."""
+    t0 = time.time()
+    procs = []
+    for url, headers in urls_headers:
+        cmd = ["curl", "-s", "-o", "/dev/null", "--max-time", str(max_time),
+               "-w", "%{http_code} %{size_download}"]
+        for h in headers:
+            cmd += ["-H", h]
+        procs.append(subprocess.Popen(cmd + [url], stdout=subprocess.PIPE, text=True))
+    codes, total = [], 0
+    for p in procs:
+        out = (p.communicate()[0] or "").split()
+        if len(out) == 2:
+            codes.append(int(out[0]))
+            total += int(float(out[1]))
+        else:
+            codes.append(0)
+    return codes, total, time.time() - t0
+
+
+def pieces(test, n, k, cid, mb):
+    """The k requests that together fetch the same bytes as one request of `test`."""
+    if test == "httpd-sd":
+        step = -(-n // k)
+        return [(f"http://{HOST}/api/clips/{cid}", [f"Range: bytes={a}-{min(a + step, n) - 1}"])
+                for a in range(0, n, step)]
+    if test == "httpd-ram":
+        per = max(1, mb // k)
+        return [(f"http://{HOST}/bench/ram?mb={per}", [])] * k
+    return None
+
+
 def split(last):
     """'SD 40% / send 58%' from the hat's own timing of the transfer."""
     if not last or not last.get("total_ms"):
@@ -105,10 +142,15 @@ def main():
     ap.add_argument("--mb", type=int, default=8, help="MB per download")
     ap.add_argument("--iface", default="en0", help="Mac Wi-Fi port (networksetup -listallhardwareports)")
     ap.add_argument("--tests", default="httpd-sd,httpd-ram", help="add web-sd,web-ram only with ENABLE_WEB8080 1")
+    ap.add_argument("--tx", default="", help="hat transmit power(s) in dBm, e.g. 8,15,20 (default: leave as is)")
+    ap.add_argument("--parallel", default="1", help="connections per download, e.g. 1,2,4 (hat serves up to 4)")
     a = ap.parse_args()
 
     if not try_get("/api/status"):
-        sys.exit(f"can't reach {HOST}; join {SSID} first")
+        # macOS often drifts back to a network with internet between runs.
+        print(f"can't reach {HOST}; trying to join {SSID} on {a.iface}...")
+        if rejoin(a.iface, timeout=40) is None:
+            sys.exit(f"still can't reach {HOST}. Join {SSID} by hand, check the hat's serial log, and retry.")
     clip = ensure_clip(a.mb)
     n = min(a.mb * MB, clip["bytes"])
     cid = clip["id"]
@@ -131,12 +173,17 @@ def main():
         "web-ram": (f"http://{HOST}:8080/ram?mb={a.mb}", [], a.mb * MB),
     }
     names = [t for t in a.tests.split(",") if t in tests]
+    pars = [int(x) for x in a.parallel.split(",")]
+    txs = [int(x) for x in a.tx.split(",")] if a.tx else [None]
+    # Columns: each test at each connection count. Only the httpd tests can be split.
+    cols = [(t, k) for t in names for k in pars if k == 1 or pieces(t, 1, k, "0", 1)]
 
     rows = []
-    for ch in [int(x) for x in a.channels.split(",")]:
-        for bw in [int(x) for x in a.bw.split(",")]:
-            print(f"\n=== channel {ch}, {bw} MHz ===")
-            try_get(f"/admin/radio?ch={ch}&bw={bw}", method="POST")
+    for ch, bw, tx in [(c, b, t) for c in [int(x) for x in a.channels.split(",")]
+                       for b in [int(x) for x in a.bw.split(",")] for t in txs]:
+        if True:
+            print(f"\n=== channel {ch}, {bw} MHz{'' if tx is None else f', {tx} dBm'} ===")
+            try_get(f"/admin/radio?ch={ch}&bw={bw}" + ("" if tx is None else f"&tx={tx}"), method="POST")
             time.sleep(3)
             took = rejoin(a.iface)
             if took is None:
@@ -148,19 +195,33 @@ def main():
             warn = "  <-- other devices are sharing the air; disconnect them" if len(rssi) > 1 else ""
             print(f"  rejoined in {took:.0f} s; hat on ch {radio.get('channel')} / {got_bw} MHz, "
                   f"{len(rssi)} station(s), RSSI {rssi} dBm{warn}")
-            for t in names:
+            got_tx = radio.get("tx_power_dbm")
+            for t, k in cols:
                 url, hdrs, expect = tests[t]
                 for r in range(a.runs):
-                    code, size, secs = curl(url, max_time=120, headers=hdrs)
-                    last = try_get("/admin/last")
-                    txt, sd_pct, send_pct = split(last)
+                    before = (try_get("/api/status") or {}).get("dropped_frames", 0)
+                    if k == 1:
+                        code, size, secs = curl(url, max_time=120, headers=hdrs)
+                        ok = code in (200, 206) and size == expect
+                        last = try_get("/admin/last")
+                        txt, sd_pct, send_pct = split(last)
+                    else:
+                        parts = pieces(t, n, k, cid, a.mb)
+                        if t == "httpd-ram":
+                            expect = len(parts) * max(1, a.mb // k) * MB
+                        codes, size, secs = curl_parallel(parts, max_time=120)
+                        code = codes[0] if len(set(codes)) == 1 else codes
+                        ok = all(c in (200, 206) for c in codes) and size == expect
+                        txt, sd_pct, send_pct = "", None, None   # /admin/last only covers one request
+                    after = (try_get("/api/status") or {}).get("dropped_frames", before)
                     mbps = size / 1e6 / secs if secs else 0
-                    ok = code in (200, 206) and size == expect
-                    drop = (last or {}).get("dropped", 0)
-                    print(f"  {t:9s} run {r + 1}: {mbps:5.2f} MB/s  {txt}"
+                    drop = max(0, after - before)
+                    label = t if k == 1 else f"{t} x{k}"
+                    print(f"  {label:12s} run {r + 1}: {mbps:5.2f} MB/s  {txt}"
                           f"{'' if ok else f'  !! HTTP {code}, got {size} of {expect} bytes'}"
                           f"{f'  !! recorder dropped {drop} frames' if drop else ''}")
-                    rows.append(dict(channel=ch, bw_asked=bw, bw_got=got_bw, stations=len(rssi),
+                    rows.append(dict(channel=ch, bw_asked=bw, bw_got=got_bw, tx_dbm=got_tx, parallel=k,
+                                     stations=len(rssi),
                                      rssi=rssi[0] if rssi else "", test=t, run=r + 1,
                                      mb_per_s=round(mbps, 3), bytes=size, seconds=round(secs, 2),
                                      sd_pct=round(sd_pct, 1) if sd_pct is not None else "",
@@ -175,16 +236,23 @@ def main():
         w.writeheader(); w.writerows(rows)
 
     print(f"\nmedian MB/s ({a.mb} MB downloads, complete runs only)")
-    print(f"{'config':14s}" + "".join(f"{t:>11s}" for t in names) + "   httpd-sd time on SD")
-    for ch, bw, got in sorted({(r["channel"], r["bw_asked"], r["bw_got"]) for r in rows}):
-        label = f"ch {ch} / {bw}" + ("" if got in (bw, None) else f"->{got}")
+    heads = [t if k == 1 else f"{t}x{k}" for t, k in cols]
+    print(f"{'config':22s}" + "".join(f"{h:>13s}" for h in heads) + "   httpd-sd time on SD")
+    for ch, bw, got, tx in sorted({(r["channel"], r["bw_asked"], r["bw_got"], r["tx_dbm"]) for r in rows},
+                                  key=lambda c: (c[0], c[1], c[3] or 0)):
+        label = f"ch {ch} / {bw}" + ("" if got in (bw, None) else f"->{got}") + (f" / {tx} dBm" if tx else "")
         cells, sdp = [], []
-        for t in names:
-            mine = [r for r in rows if (r["channel"], r["bw_asked"], r["test"]) == (ch, bw, t) and r["ok"]]
-            cells.append(f"{statistics.median([r['mb_per_s'] for r in mine]):11.2f}" if mine else f"{'fail':>11s}")
-            if t == "httpd-sd":
+        for t, k in cols:
+            mine = [r for r in rows if (r["channel"], r["bw_asked"], r["tx_dbm"], r["test"], r["parallel"])
+                    == (ch, bw, tx, t, k) and r["ok"]]
+            cells.append(f"{statistics.median([r['mb_per_s'] for r in mine]):13.2f}" if mine else f"{'fail':>13s}")
+            if t == "httpd-sd" and k == 1:
                 sdp = [r["sd_pct"] for r in mine if r["sd_pct"] != ""]
-        print(f"{label:14s}" + "".join(cells) + (f"   {statistics.median(sdp):.0f}%" if sdp else ""))
+        print(f"{label:22s}" + "".join(cells) + (f"   {statistics.median(sdp):.0f}%" if sdp else ""))
+    best_cfg = max((r for r in rows if r["test"] == "httpd-sd" and r["ok"]), key=lambda r: r["mb_per_s"], default=None)
+    if best_cfg:
+        print(f"\nfastest real clip download: ch {best_cfg['channel']} / {best_cfg['bw_asked']} MHz / "
+              f"{best_cfg['tx_dbm']} dBm with {best_cfg['parallel']} connection(s): {best_cfg['mb_per_s']:.2f} MB/s")
 
     if sd_only:
         print(f"\nSD read alone: {statistics.median(sd_only):.2f} MB/s median")

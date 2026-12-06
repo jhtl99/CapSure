@@ -1,143 +1,103 @@
-import { useEffect, useState } from 'react';
-import { Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { SafeAreaView, StatusBar, StyleSheet, Pressable, Text, View } from 'react-native';
 
-import { DEFAULT_BASE_URL, STATUS_MISSES_BEFORE_LOST, STATUS_POLL_MS } from './src/config';
-import { DeviceClient } from './src/device/client';
-import type { ClipMeta, DeviceStatus } from './src/device/types';
+import { AppStoreProvider, useConnection, useStores } from './src/store/AppStore';
 import { ConnectScreen } from './src/screens/ConnectScreen';
 import { GalleryScreen } from './src/screens/GalleryScreen';
 import { PlayerScreen } from './src/screens/PlayerScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { WifiTestScreen } from './src/screens/WifiTestScreen';
-import { Banner } from './src/ui/components';
-import { SWITCH_HINT } from './src/ui/messages';
 import { colors, space, type } from './src/ui/theme';
 
-type Tab = 'clips' | 'settings';
+type Tab = 'clips' | 'hat';
+
+export default function App() {
+  return (
+    <AppStoreProvider>
+      <Shell />
+    </AppStoreProvider>
+  );
+}
 
 /**
- * Connect, then two tabs. The player covers both while a clip is open.
- * Status polling lives here so Settings stays current without the gallery
- * having to know about the battery.
+ * Two tabs that stay mounted (so each keeps its scroll position and nothing
+ * reloads when you switch), with the player and the Wi-Fi test drawn on top.
+ * Everything long-lived -- the connection, the clips, downloads -- is in the
+ * store, so opening or closing a screen never starts or loses work.
  */
-export default function App() {
-  const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE_URL);
-  const [client, setClient] = useState<DeviceClient | null>(null);
-  const [status, setStatus] = useState<DeviceStatus | null>(null);
-  const [tab, setTab] = useState<Tab>('clips');
-  const [player, setPlayer] = useState<{ clips: ClipMeta[]; id: string } | null>(null);
-
-  const [linkLost, setLinkLost] = useState(false);
+function Shell() {
+  const { library } = useStores();
+  const conn = useConnection();
+  const [tab, setTab] = useState<Tab>(() =>
+    Object.keys(library.state.get()).length ? 'clips' : 'hat'
+  );
+  const [player, setPlayer] = useState<{ keys: string[]; key: string } | null>(null);
   const [wifiTest, setWifiTest] = useState(false);
-  // Off after a deliberate Disconnect, so the connect screen doesn't jump straight back in.
-  const [autoConnect, setAutoConnect] = useState(true);
 
+  // The first connection (and the first after Disconnect) lands on Clips.
+  // Reconnecting after a blip does not move you.
+  const jumpOnConnect = useRef(true);
   useEffect(() => {
-    if (!client) return;
-    let misses = 0;
-    let polling = false;
-    setLinkLost(false);
-    const t = setInterval(() => {
-      // A download already proves the link and owns the device's one client slot.
-      if (polling || client.transferring) return;
-      polling = true;
-      client
-        .getStatus()
-        .then((s) => {
-          misses = 0;
-          setLinkLost(false);
-          setStatus(s);
-        })
-        .catch(() => {
-          // Settings still shows the last reading.
-          misses++;
-          if (misses >= STATUS_MISSES_BEFORE_LOST) setLinkLost(true);
-        })
-        .finally(() => {
-          polling = false;
-        });
-    }, STATUS_POLL_MS);
-    return () => clearInterval(t);
-  }, [client]);
+    if (conn.phase === 'off') jumpOnConnect.current = true;
+    if (conn.phase === 'connected' && jumpOnConnect.current) {
+      jumpOnConnect.current = false;
+      setTab('clips');
+    }
+  }, [conn.phase]);
 
-  function disconnect() {
-    setAutoConnect(false);
-    setClient(null);
-    setStatus(null);
-    setPlayer(null);
-    setLinkLost(false);
-    setTab('clips');
-  }
-
-  const connected = client && status;
+  const hatContent =
+    conn.phase === 'connected' && conn.status ? (
+      <SettingsScreen status={conn.status} onOpenWifiTest={() => setWifiTest(true)} />
+    ) : (
+      <ConnectScreen onOpenWifiTest={() => setWifiTest(true)} />
+    );
 
   return (
     <SafeAreaView style={styles.root}>
       <StatusBar barStyle="light-content" />
-
-      {wifiTest ? (
-        <WifiTestScreen onBack={() => setWifiTest(false)} />
-      ) : player && client ? (
-        <PlayerScreen
-          client={client}
-          clips={player.clips}
-          startId={player.id}
-          onBack={() => setPlayer(null)}
-        />
-      ) : connected ? (
-        <View style={styles.shell}>
-          {linkLost ? (
-            <View style={styles.lost}>
-              <Banner tone="warn">{`Lost contact with the hat. ${SWITCH_HINT}`}</Banner>
-            </View>
-          ) : null}
-          <View style={styles.body}>
-            {tab === 'clips' ? (
-              <GalleryScreen
-                client={client}
-                onStatus={setStatus}
-                onOpenClip={(meta, clips) => setPlayer({ clips, id: meta.id })}
-              />
-            ) : (
-              <SettingsScreen
-                client={client}
-                status={status}
-                onConnected={(c, s) => {
-                  setClient(c);
-                  setStatus(s);
-                  setBaseUrl(c.baseUrl);
-                }}
-                onDisconnect={disconnect}
-              />
-            )}
+      <View style={styles.shell}>
+        <View style={styles.body}>
+          <View style={[styles.page, tab !== 'clips' && styles.hidden]}>
+            <GalleryScreen
+              onOpenClip={(key, keys) => setPlayer({ key, keys })}
+              onOpenHat={() => setTab('hat')}
+            />
           </View>
-          <TabBar tab={tab} onChange={setTab} />
+          <View style={[styles.page, tab !== 'hat' && styles.hidden]}>{hatContent}</View>
         </View>
-      ) : (
-        <ConnectScreen
-          baseUrl={baseUrl}
-          onBaseUrlChange={setBaseUrl}
-          onOpenWifiTest={() => setWifiTest(true)}
-          autoConnect={autoConnect}
-          onConnected={(c, s) => {
-            setClient(c);
-            setStatus(s);
-            setBaseUrl(c.baseUrl);
-          }}
-        />
-      )}
+        <TabBar tab={tab} onChange={setTab} connected={conn.phase === 'connected'} />
+
+        {player ? (
+          <View style={styles.overlay}>
+            <PlayerScreen keys={player.keys} startKey={player.key} onBack={() => setPlayer(null)} />
+          </View>
+        ) : null}
+        {wifiTest ? (
+          <View style={styles.overlay}>
+            <WifiTestScreen onBack={() => setWifiTest(false)} />
+          </View>
+        ) : null}
+      </View>
     </SafeAreaView>
   );
 }
 
-function TabBar({ tab, onChange }: { tab: Tab; onChange: (tab: Tab) => void }) {
+function TabBar({
+  tab,
+  onChange,
+  connected,
+}: {
+  tab: Tab;
+  onChange: (tab: Tab) => void;
+  connected: boolean;
+}) {
   return (
     <View style={styles.tabs}>
       <TabButton label="Clips" active={tab === 'clips'} onPress={() => onChange('clips')} />
       <TabButton
-        label="Settings"
-        active={tab === 'settings'}
-        onPress={() => onChange('settings')}
+        label={connected ? 'Hat' : 'Hat · connect'}
+        active={tab === 'hat'}
+        onPress={() => onChange('hat')}
       />
     </View>
   );
@@ -164,7 +124,9 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   shell: { flex: 1 },
   body: { flex: 1 },
-  lost: { paddingHorizontal: space.md, paddingTop: space.sm },
+  page: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
+  hidden: { display: 'none' },
+  overlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg },
   tabs: {
     flexDirection: 'row',
     borderTopWidth: StyleSheet.hairlineWidth,

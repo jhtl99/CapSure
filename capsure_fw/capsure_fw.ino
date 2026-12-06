@@ -61,7 +61,7 @@
 // and polarity are confirmed: driving PWR_HOLD the wrong way could cut power mid-write.
 
 #define LED_ENABLED         1          // external recording LED is installed
-#define WIFI_SWITCH_ENABLED 1          // read the D1 ground strap; there is no physical switch
+#define WIFI_SWITCH_ENABLED 0          // 0 = ignore D1, AP always on (no strap wired); 1 = D1 to GND turns Wi-Fi on
 #define ENABLE_WEB8080      0          // Arduino WebServer on :8080, only for the server comparison (~40 KB RAM)
 
 // ---- pool table detection: >= GREEN_ON_PCT of the frame is green -> table ----
@@ -201,7 +201,11 @@ volatile int ledFeedback = 0;            // blinks to show on the LED (1 = press
 
 // The wall clock survives deep sleep ('x'): the ESP32's RTC keeps counting,
 // and this flag lives in RTC memory. It does not survive losing power.
-RTC_DATA_ATTR bool rtcClockSet = false;
+// Set once the phone has given us the time. RTC_NOINIT survives every reset
+// that keeps power (crash, watchdog, re-upload, deep sleep); a cold power-on
+// leaves it random, hence the magic value instead of a bool.
+#define RTC_CLOCK_MAGIC 0xC10CC10Cu
+RTC_NOINIT_ATTR uint32_t rtcClockMagic;
 
 // safe shutdown ('x'): capture stops, writer drains and closes, then deep sleep
 volatile bool captureStop = false, writerStop = false, writerDone = false;
@@ -1064,6 +1068,21 @@ String statusJson() {
   return j;
 }
 
+// A clip saved before the phone set the clock gets its real time once the
+// clock is set, but only while the hat stays on: pressUs means nothing after a
+// reboot. So the first time we can work the time out, write it into the .sum
+// file, and it survives power-offs.
+void pinClipTime(ClipSummary &sm) {
+  if (sm.unixAtPress > 0 || sm.boot != bootId || !clockSet) return;
+  sm.unixAtPress = clockOffsetMs + sm.pressUs / 1000;
+  File w = SD.open(clipPath(sm.id, "sum"), FILE_WRITE);
+  if (w) { w.write((uint8_t *)&sm, sizeof sm); w.close(); }
+  xSemaphoreTake(idxMux, portMAX_DELAY);
+  summaries[sm.id] = sm;
+  xSemaphoreGive(idxMux);
+  Serial.printf("clip %04lu: time pinned to %lld\n", (unsigned long)sm.id, (long long)sm.unixAtPress);
+}
+
 String clipJson(const ClipSummary &c) {
   // Worked out on every listing, so a clip saved before the phone set the clock
   // gets its real time once the clock is set (same boot only).
@@ -1083,6 +1102,14 @@ String clipJson(const ClipSummary &c) {
 //                     radio: channel / bandwidth
 // =====================================================================
 volatile int reqChannel = AP_CHANNEL_DEFAULT, reqBw = 20;
+// AP transmit power in quarter-dBm (34 = 8.5 dBm, the chip's max is 84 = 21 dBm).
+// Kept low so the radio heats the camera less; POST /admin/radio?tx=15 tries more.
+#define AP_TX_QDBM 34
+volatile int txQdbm = AP_TX_QDBM;
+void applyTxPower() {
+  esp_err_t e = esp_wifi_set_max_tx_power((int8_t)txQdbm);
+  if (e != ESP_OK) Serial.printf("radio: set tx power %.1f dBm failed: %s\n", txQdbm / 4.0f, esp_err_to_name(e));
+}
 
 void applyRadio(int ch, int bw) {
   WiFi.softAP(AP_SSID, AP_PASS, ch, 0, 4);
@@ -1097,6 +1124,7 @@ void applyRadio(int ch, int bw) {
 void radioTask(void *) {
   vTaskDelay(pdMS_TO_TICKS(400));                           // let the HTTP reply leave first
   applyRadio(reqChannel, reqBw);
+  applyTxPower();                                          // softAP() resets it
   vTaskDelete(nullptr);
 }
 
@@ -1200,7 +1228,7 @@ static esp_err_t hTime(httpd_req_t *req) {
   clockSet = true;
   struct timeval tv = { (time_t)(unixMs / 1000), (suseconds_t)((unixMs % 1000) * 1000) };
   settimeofday(&tv, nullptr);
-  rtcClockSet = true;
+  rtcClockMagic = RTC_CLOCK_MAGIC;
   Serial.printf("clock set: %lld\n", unixMs);
   return sendJson(req, 200, statusJson());
 }
@@ -1222,6 +1250,7 @@ static esp_err_t hClips(httpd_req_t *req) {
     bool known = summaries.count(id);
     if (!getSummary(id, sm, &err)) continue;
     if (!known) built++;
+    pinClipTime(sm);
     if (!first) j += ",";
     j += clipJson(sm);
     first = false;
@@ -1464,6 +1493,10 @@ static esp_err_t hBenchSd(httpd_req_t *req) {
     int64_t b = esp_timer_get_time();
     x.sdUs += b - a; x.maxSdUs = max(x.maxSdUs, b - a);
     x.chunks++; x.bytes += k; off += k;
+    // With the camera idle the card never makes us wait, and a loop that never
+    // blocks starves IDLE0 until the task watchdog resets the hat. One tick
+    // per chunk is enough to feed it.
+    vTaskDelay(1);
   }
   apiReader->close();
   x.totalUs = esp_timer_get_time() - t0;
@@ -1605,12 +1638,16 @@ static esp_err_t hLast(httpd_req_t *req) { return sendJson(req, 200, xferJson(la
 
 static esp_err_t hRadioGet(httpd_req_t *req) { return sendJson(req, 200, radioJson()); }
 
-// POST /admin/radio?ch=11&bw=40 : reply, then restart the AP on that channel
+// POST /admin/radio?ch=11&bw=40&tx=15 : reply, then restart the AP on that
+// channel. tx (dBm, 2-20) is optional; without it the power stays as it is.
 static esp_err_t hRadioSet(httpd_req_t *req) {
-  int ch = queryInt(req, "ch", -1), bw = queryInt(req, "bw", 20);
+  int ch = queryInt(req, "ch", -1), bw = queryInt(req, "bw", 20), tx = queryInt(req, "tx", -1);
   if (ch < 1 || ch > 13 || (bw != 20 && bw != 40)) return sendErr(req, 400, "bad_request", "ch 1-13, bw 20|40");
+  if (tx != -1 && (tx < 2 || tx > 20)) return sendErr(req, 400, "bad_request", "tx 2-20 dBm");
   reqChannel = ch; reqBw = bw;
-  esp_err_t e = sendJson(req, 200, "{\"ok\":true,\"channel\":" + String(ch) + ",\"bw\":" + String(bw) + "}");
+  if (tx != -1) txQdbm = tx * 4;
+  esp_err_t e = sendJson(req, 200, "{\"ok\":true,\"channel\":" + String(ch) + ",\"bw\":" + String(bw) +
+                                   ",\"tx_dbm\":" + String(txQdbm / 4.0f, 1) + "}");
   xTaskCreatePinnedToCore(radioTask, "radio", 4096, nullptr, 3, nullptr, 0);
   return e;
 }
@@ -1828,7 +1865,7 @@ void apStart() {
   applyRadio(reqChannel, reqBw);
   // The phone is normally nearby. Low TX power keeps the ESP from conducting
   // unnecessary heat into the adjacent camera module.
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyTxPower();
   Serial.print(">>> Wi-Fi ON, AP up, IP: "); Serial.println(WiFi.softAPIP());
   if (!serversStarted) { startApi(); if (ENABLE_WEB8080) startWeb(); serversStarted = true; }
   apOn = true;
@@ -2052,15 +2089,24 @@ void setup() {
   // SHUTDOWN_PIN / PWR_HOLD_PIN: reserved, intentionally not configured yet
   crcInit();
   bootId = esp_random();
-  // Waking from deep sleep: the RTC kept time, so the clock is still right.
-  if (rtcClockSet && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED) {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    int64_t nowMs = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    if (nowMs > 1700000000000LL) {
-      clockOffsetMs = nowMs - esp_timer_get_time() / 1000;
-      clockSet = true;
-      Serial.println("clock kept through deep sleep");
+  // Any reset that kept power (deep sleep, crash, watchdog, re-upload) leaves the
+  // RTC counting, and the system clock with it. Only a cold power-on or a
+  // brownout loses the time; then clips wait for the phone as before.
+  {
+    esp_reset_reason_t why = esp_reset_reason();
+    bool keptPower = why != ESP_RST_POWERON && why != ESP_RST_BROWNOUT && why != ESP_RST_UNKNOWN;
+    if (!keptPower) rtcClockMagic = 0;
+    if (keptPower && rtcClockMagic == RTC_CLOCK_MAGIC) {
+      struct timeval tv;
+      gettimeofday(&tv, nullptr);
+      int64_t nowMs = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+      if (nowMs > 1700000000000LL) {
+        clockOffsetMs = nowMs - esp_timer_get_time() / 1000;
+        clockSet = true;
+        Serial.printf("clock kept through reset (reason %d)\n", (int)why);
+      } else {
+        rtcClockMagic = 0;
+      }
     }
   }
 
@@ -2158,7 +2204,7 @@ void setup() {
   Serial.printf("Pins: save button D0, LED D4 (%s), Wi-Fi enable D1 (%s)\n",
                 LED_ENABLED ? "enabled" : "disabled",
                 WIFI_SWITCH_ENABLED ? "LOW = on" : "disabled, AP always on");
-  Serial.println("Recording. Serial: s = save, l = list clips, x = safe shutdown, b = button debug, d = detection on/off, h = heap, g = toggle per-check green output, t = table status, c = cool camera (heat test), p = snapshot, r = resume");
+  Serial.println("Recording. Serial: s or q = save (like the button), l = list clips, x = safe shutdown, b = button debug, d = detection on/off, h = heap, g = toggle per-check green output, t = table status, c = cool camera (heat test), p = snapshot, r = resume");
 }
 
 void loop() {
@@ -2199,7 +2245,7 @@ void loop() {
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == 'x') safeShutdown();                           // does not return
-    if (ch == 's' || ch == 'S') {                           // serial save command; GPIO1 button remains active
+    if (ch == 's' || ch == 'S' || ch == 'q') {               // same as pressing the save button
       requestSave(esp_timer_get_time());
       ledFeedback = 1;
     }
@@ -2259,7 +2305,7 @@ void loop() {
       uint32_t a0 = millis();
       applySpeed();
       if (millis() - a0 > 100) Serial.printf("[slow] applySpeed took %lu ms\n", (unsigned long)(millis() - a0));
-      if (apOn) WiFi.setTxPower(WIFI_POWER_8_5dBm);
+      if (apOn) applyTxPower();
     }
   }
 

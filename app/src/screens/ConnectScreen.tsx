@@ -1,107 +1,51 @@
-import { useEffect, useRef, useState } from 'react';
-import {
-  ActivityIndicator,
-  AppState,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { useState } from 'react';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Image } from 'expo-image';
 
-import { DeviceClient } from '../device/client';
-import type { DeviceStatus } from '../device/types';
 import { normalizeBaseUrl } from '../device/validate';
-import {
-  AUTO_CONNECT_MS,
-  CONNECT_TIMEOUT_MS,
-  DEVICE_URL,
-  HAT_NETWORK,
-  HAT_PASSWORD,
-  MOCK_URL,
-  REQUEST_TIMEOUT_MS,
-} from '../config';
+import { DEVICE_URL, HAT_NETWORK, HAT_PASSWORD, MOCK_URL } from '../config';
+import { useConnection, useLibrary, useStores } from '../store/AppStore';
 import { Banner, Button, Card, Row } from '../ui/components';
 import { describeError } from '../ui/messages';
+import { PhoneStorageCard } from '../ui/PhoneStorageCard';
 import { colors, radius, space, type } from '../ui/theme';
 
 /**
- * Getting the phone onto the hat. The steps are what a player does; the app
- * keeps looking for the hat in the background, so coming back from Wi-Fi
- * settings is enough. Addresses and the mock live under Developer options.
+ * Getting the phone onto the hat. The steps are what a player does; the
+ * connection manager keeps looking in the background, so coming back from
+ * Wi-Fi settings is enough. Addresses and the mock live under Developer options.
  */
-export function ConnectScreen({
-  baseUrl,
-  onBaseUrlChange,
-  onConnected,
-  onOpenWifiTest,
-  autoConnect = true,
-}: {
-  baseUrl: string;
-  onBaseUrlChange: (url: string) => void;
-  onConnected: (client: DeviceClient, status: DeviceStatus) => void;
-  onOpenWifiTest: () => void;
-  /** False right after the user disconnected on purpose. */
-  autoConnect?: boolean;
-}) {
-  const [looking, setLooking] = useState(autoConnect);
+export function ConnectScreen({ onOpenWifiTest }: { onOpenWifiTest: () => void }) {
+  const { connection } = useStores();
+  const { phase, tries, baseUrl } = useConnection();
+  const libraryCount = Object.keys(useLibrary()).length;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [tries, setTries] = useState(0);
   const [devOpen, setDevOpen] = useState(baseUrl !== DEVICE_URL);
+  const [draft, setDraft] = useState(baseUrl);
   const [preview, setPreview] = useState<string | null>(null);
-  const attempting = useRef(false);
-  const done = useRef(false);
 
-  async function attempt(quiet: boolean) {
-    if (attempting.current || done.current) return;
-    attempting.current = true;
-    if (!quiet) {
-      setBusy(true);
-      setError(null);
-    }
+  async function connectNow() {
+    setBusy(true);
+    setError(null);
     try {
-      const client = new DeviceClient({ baseUrl, timeoutMs: REQUEST_TIMEOUT_MS });
-      const status = await client.getStatus({ timeoutMs: quiet ? 2500 : CONNECT_TIMEOUT_MS });
-      // The hat has no battery-backed clock. Set it before anything else, or
-      // every clip it saves is stamped with the wrong time.
-      const synced = await client.setTime(Date.now());
-      done.current = true;
-      onConnected(client, synced ?? status);
+      await connection.connectNow();
     } catch (e) {
-      setTries((n) => n + 1);
-      if (!quiet) setError(describeError(e));
+      setError(describeError(e));
     } finally {
-      attempting.current = false;
-      if (!quiet) setBusy(false);
+      setBusy(false);
     }
   }
 
-  // Keep looking while this screen is open and the app is in front. Coming
-  // back from Wi-Fi settings triggers a try straight away.
-  useEffect(() => {
-    let valid = true;
+  function applyAddress(url: string) {
+    setDraft(url);
     try {
-      normalizeBaseUrl(baseUrl);
-    } catch {
-      valid = false;
+      connection.setBaseUrl(url);
+      setError(null);
+    } catch (e) {
+      setError(describeError(e));
     }
-    if (!valid || !looking) return;
-    void attempt(true);
-    const t = setInterval(() => {
-      if (AppState.currentState === 'active') void attempt(true);
-    }, AUTO_CONNECT_MS);
-    const sub = AppState.addEventListener('change', (s) => {
-      if (s === 'active') void attempt(true);
-    });
-    return () => {
-      clearInterval(t);
-      sub.remove();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseUrl, looking]);
+  }
 
   function checkCamera() {
     try {
@@ -112,8 +56,9 @@ export function ConnectScreen({
     }
   }
 
+  const looking = phase === 'searching' || phase === 'lost';
   const steps = [
-    { title: 'Power on the hat', body: 'Its Wi-Fi network starts automatically because the Wi-Fi enable pin is wired on.' },
+    { title: 'Power on the hat', body: 'Its Wi-Fi network starts on its own a few seconds later.' },
     { title: `Join “${HAT_NETWORK}” in Wi-Fi settings`, body: `Password ${HAT_PASSWORD}. If your phone warns that the network has no internet, stay connected.` },
     { title: 'Come back here', body: 'CapSure connects on its own as soon as the hat answers.' },
   ];
@@ -129,7 +74,7 @@ export function ConnectScreen({
         <View style={styles.searching}>
           <ActivityIndicator color={colors.accent} />
           <View style={{ flex: 1 }}>
-            <Text style={type.body}>Looking for your hat…</Text>
+            <Text style={type.body}>{phase === 'lost' ? 'Lost the hat, reconnecting…' : 'Looking for your hat…'}</Text>
             <Text style={type.dim}>
               {tries === 0 ? 'Checking now' : `Checked ${tries} ${tries === 1 ? 'time' : 'times'}, trying every few seconds`}
             </Text>
@@ -143,6 +88,12 @@ export function ConnectScreen({
           </View>
         </View>
       )}
+
+      {libraryCount > 0 ? (
+        <Text style={type.dim}>
+          {`Your ${libraryCount} ${libraryCount === 1 ? 'clip is' : 'clips are'} still in the Clips tab while the hat is away.`}
+        </Text>
+      ) : null}
 
       <Card>
         {steps.map((s, i) => (
@@ -159,14 +110,9 @@ export function ConnectScreen({
       </Card>
 
       {error ? <Banner tone="bad">{error}</Banner> : null}
-      <Button
-        title="Connect now"
-        onPress={() => {
-          setLooking(true); // keep trying in the background from here on
-          void attempt(false);
-        }}
-        busy={busy}
-      />
+      <Button title="Connect now" onPress={connectNow} busy={busy} />
+
+      {libraryCount > 0 ? <PhoneStorageCard /> : null}
 
       <Pressable onPress={() => setDevOpen((o) => !o)} style={styles.devToggle} accessibilityRole="button">
         <Text style={type.dim}>{devOpen ? 'Developer options ▴' : 'Developer options ▾'}</Text>
@@ -176,22 +122,29 @@ export function ConnectScreen({
         <Card>
           <Text style={type.heading}>Device address</Text>
           <TextInput
-            value={baseUrl}
-            onChangeText={onBaseUrlChange}
+            value={draft}
+            onChangeText={setDraft}
+            onSubmitEditing={() => applyAddress(draft)}
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
+            returnKeyType="done"
             placeholder={DEVICE_URL}
             placeholderTextColor={colors.textDim}
             style={styles.input}
           />
           <View style={styles.presets}>
-            <Text style={styles.preset} onPress={() => onBaseUrlChange(DEVICE_URL)}>
+            <Text style={styles.preset} onPress={() => applyAddress(DEVICE_URL)}>
               hat (192.168.4.1)
             </Text>
-            <Text style={styles.preset} onPress={() => onBaseUrlChange(MOCK_URL)}>
+            <Text style={styles.preset} onPress={() => applyAddress(MOCK_URL)}>
               mock server
             </Text>
+            {draft !== baseUrl ? (
+              <Text style={styles.preset} onPress={() => applyAddress(draft)}>
+                use typed address
+              </Text>
+            ) : null}
           </View>
           <View style={{ gap: space.sm }}>
             <Button title="Check camera" variant="secondary" onPress={checkCamera} />
