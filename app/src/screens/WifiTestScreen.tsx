@@ -133,7 +133,8 @@ export function WifiTestScreen({ onBack }: { onBack: () => void }) {
       }
       const c = clips[0];
       const want = Math.min(16 * 1024 * 1024, c.bytes);
-      for (const parallel of [1, DOWNLOAD_PARALLEL]) {
+      const connectionCounts = DOWNLOAD_PARALLEL === 1 ? [1] : [1, DOWNLOAD_PARALLEL];
+      for (const parallel of connectionCounts) {
         const dest = new File(Paths.cache, 'parallel-bench.cap');
         if (dest.exists) dest.delete();
         dest.create();
@@ -214,7 +215,7 @@ export function WifiTestScreen({ onBack }: { onBack: () => void }) {
           disabled={!!busy}
         />
         <Button
-          title={`5. Compare 1 vs ${DOWNLOAD_PARALLEL} connections (16 MB)`}
+          title={DOWNLOAD_PARALLEL === 1 ? '5. Test 1 connection (16 MB)' : `5. Compare 1 vs ${DOWNLOAD_PARALLEL} connections (16 MB)`}
           variant="secondary"
           onPress={compareParallel}
           busy={busy === 'parallel'}

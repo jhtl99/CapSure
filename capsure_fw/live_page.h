@@ -1,7 +1,9 @@
-// The /live page: camera view, table status and sensor sliders. Served by hLive().
+// The /live page: camera view, table status and sensor sliders. Served by
+// hLive().
 #pragma once
 
-static const char LIVE_HTML[] = R"HTML(<!doctype html><html><head><meta charset="utf-8">
+static const char LIVE_HTML[] =
+    R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>CapSure live</title>
 <style>
 body{margin:0;background:#0e1013;color:#e8ebee;font:15px system-ui,sans-serif}

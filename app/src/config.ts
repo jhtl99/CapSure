@@ -42,8 +42,7 @@ export const STATUS_MISSES_BEFORE_LOST = 2;
 export const STATUS_POLL_MS = 5000;
 
 /**
- * Clip chunks downloaded at once, each on its own connection. Matches
- * XFER_WORKERS in the firmware. Set to 1 for the old one-at-a-time behaviour,
- * or when using the mock without --multi-client (it answers overlaps with 503).
+ * Clip chunks downloaded at once, each on its own connection. Keep this at 1
+ * so recording and clip transfer do not issue competing reads to the SD card.
  */
-export const DOWNLOAD_PARALLEL = 2;
+export const DOWNLOAD_PARALLEL = 1;

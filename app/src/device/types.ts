@@ -11,6 +11,8 @@ export interface DeviceStatus {
   battery_pct: number;
   battery_mv: number;
   storage_free_mb: number;
+  /** True when free space was sampled at startup, not refreshed while recording. */
+  storage_free_at_boot?: boolean;
   storage_total_mb: number;
   dropped_frames: number;
   clock_unix_ms: number;

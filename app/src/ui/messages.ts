@@ -16,6 +16,7 @@ export function describeError(e: unknown): string {
   }
   if (e instanceof InvalidAddressError) return e.message;
   if (e instanceof DeviceApiError) {
+    if (e.code === 'clip_corrupt') return `This recording is damaged. ${e.message}`;
     if (e.code === 'version_mismatch') return e.message;
     if (e.status === 503 && e.code !== 'not_ready') {
       return 'The hat is busy with another phone. Close CapSure there, or wait a moment and try again.';

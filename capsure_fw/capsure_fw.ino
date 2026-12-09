@@ -165,9 +165,9 @@
 // Recording resolution. OV3660 on our board (max 2048x1536). 1280x720 JPEGs
 // are ~3x the size of 640x480 ones (~1.7 MB/s at 24 fps): fine for the SD
 // card, slower to transfer. Keep CLIP_W/CLIP_H in step with CAM_FRAMESIZE.
-#define CAM_FRAMESIZE FRAMESIZE_HD     // FRAMESIZE_VGA = 640x480, FRAMESIZE_SVGA = 800x600, FRAMESIZE_HD = 1280x720
-#define CLIP_W        1280
-#define CLIP_H        720
+#define CAM_FRAMESIZE FRAMESIZE_VGA    // lower SD write load while testing card stability
+#define CLIP_W        640
+#define CLIP_H        480
 #define AUDIO_RATE    16000
 
 const char *AP_SSID = "CapSure-1234";
@@ -582,7 +582,27 @@ void detectTask(void *) {
 void wflush() {
   if (!wlen) return;
   uint32_t t = millis();
-  if (segFile.write(wbuf, wlen) != wlen) writeErrors++;
+  size_t wanted = wlen;
+  uint32_t pos = segFile ? segFile.position() : 0;
+  errno = 0;
+  size_t wrote = segFile ? segFile.write(wbuf, wanted) : 0;
+  int writeErrno = errno;
+  if (wrote != wanted) {
+    cur.ioFailures |= SEG_WRITE_FAILED;
+    writeErrors++;
+    // Do not flood Serial on a failing card: print the first ten failures and
+    // then every 25th. The buffer is still discarded by the current recorder,
+    // so this segment may contain a hole and must be treated as suspect.
+    if (writeErrors <= 10 || writeErrors % 25 == 0) {
+      uint32_t actualSize = segFile ? segFile.size() : 0;
+      Serial.printf("[SD-WRITE ERROR #%lu] seg=%08lu file=%s pos=%lu wanted=%u wrote=%u "
+                    "file_size_now=%lu elapsed=%lu ms open=%s errno=%d (%s); BUFFER DISCARDED, SEGMENT MAY BE CORRUPT\n",
+                    (unsigned long)writeErrors, (unsigned long)cur.id, segPath(cur.id).c_str(),
+                    (unsigned long)pos, (unsigned)wanted, (unsigned)wrote,
+                    (unsigned long)actualSize, (unsigned long)(millis() - t), segFile ? "yes" : "no",
+                    writeErrno, writeErrno ? strerror(writeErrno) : "not set");
+    }
+  }
   uint32_t dt = millis() - t; if (dt > worstWrite) worstWrite = dt;
   wlen = 0;
 }
@@ -602,9 +622,22 @@ void openSeg(int64_t ts) {
   cur = {}; cur.id = nextSegId++; cur.firstTs = cur.lastTs = ts;
   curPackets = 0;
   curIdx.clear();
+  errno = 0;
   segFile = SD.open(segPath(cur.id), FILE_WRITE);
+  int openErrno = errno;
+  if (!segFile)
+    Serial.printf("[SD-OPEN ERROR] cannot create segment %08lu at %s errno=%d (%s)\n",
+                  (unsigned long)cur.id, segPath(cur.id).c_str(), openErrno,
+                  openErrno ? strerror(openErrno) : "not set");
   SegHdr h = {};                                           // placeholder, rewritten on close
-  segFile.write((uint8_t *)&h, sizeof h);
+  errno = 0;
+  size_t wrote = segFile ? segFile.write((uint8_t *)&h, sizeof h) : 0;
+  int headerErrno = errno;
+  if (wrote != sizeof h) cur.ioFailures |= SEG_HEADER_FAILED;
+  if (wrote != sizeof h)
+    Serial.printf("[SD-WRITE ERROR] segment %08lu header wanted=%u wrote=%u errno=%d (%s)\n",
+                  (unsigned long)cur.id, (unsigned)sizeof h, (unsigned)wrote, headerErrno,
+                  headerErrno ? strerror(headerErrno) : "not set");
   segOpen = true;
 }
 
@@ -662,8 +695,10 @@ void doSave(int64_t T) {
     s.refs++;
     uint32_t fileBytes = s.bytes + sizeof(SegHdr);
     total += fileBytes; n++;
-    m.printf("%s    {\"id\": %lu, \"crc\": %lu, \"bytes\": %lu}", first ? "" : ",\n",
+    m.printf("%s    {\"id\": %lu, \"crc\": %lu, \"bytes\": %lu", first ? "" : ",\n",
              (unsigned long)s.id, (unsigned long)s.crc, (unsigned long)fileBytes);
+    if (s.ioFailures) m.printf(", \"io_failures\": %lu", (unsigned long)s.ioFailures);
+    m.print("}");
     first = false;
   }
   m.printf("\n  ],\n  \"total_bytes\": %lu\n}\n", (unsigned long)total);
@@ -709,16 +744,63 @@ void enforceRetention() {
 
 void closeSeg() {
   wflush();
+  uint32_t expectedSize = sizeof(SegHdr) + cur.bytes;
   SegHdr h;
   memcpy(h.magic, "CAPS1SEG", 8); h.version = 1; h.segId = cur.id;
   h.firstTs = cur.firstTs; h.lastTs = cur.lastTs; h.crc = cur.crc; h.packets = curPackets;
-  segFile.seek(0);
-  segFile.write((uint8_t *)&h, sizeof h);
+  errno = 0;
+  bool sought = segFile && segFile.seek(0);
+  int seekErrno = errno;
+  if (!sought) cur.ioFailures |= SEG_HEADER_FAILED;
+  if (!sought)
+    Serial.printf("[SD-HEADER ERROR] seg=%08lu could not seek to header errno=%d (%s)\n",
+                  (unsigned long)cur.id, seekErrno, seekErrno ? strerror(seekErrno) : "not set");
+  errno = 0;
+  size_t headerWrote = sought ? segFile.write((uint8_t *)&h, sizeof h) : 0;
+  int headerErrno = errno;
+  if (headerWrote != sizeof h) cur.ioFailures |= SEG_HEADER_FAILED;
+  if (headerWrote != sizeof h)
+    Serial.printf("[SD-HEADER ERROR] seg=%08lu wanted=%u wrote=%u errno=%d (%s)\n",
+                  (unsigned long)cur.id, (unsigned)sizeof h, (unsigned)headerWrote,
+                  headerErrno, headerErrno ? strerror(headerErrno) : "not set");
   segFile.close();
   segOpen = false;
 
+  // File::size() on an open FILE_WRITE handle can remain zero until close()
+  // commits the directory entry.  Reopen the file before declaring it corrupt;
+  // otherwise every healthy segment can be reported as zero bytes.
+  String dataPath = segPath(cur.id);
+  errno = 0;
+  File verify = SD.open(dataPath, FILE_READ);
+  int verifyErrno = errno;
+  if (!verify) {
+    Serial.printf("[SD-SEGMENT VERIFY ERROR] seg=%08lu file=%s could not reopen after close "
+                  "errno=%d (%s); segment health is UNKNOWN\n",
+                  (unsigned long)cur.id, dataPath.c_str(), verifyErrno,
+                  verifyErrno ? strerror(verifyErrno) : "not set");
+  } else {
+    uint32_t actualSize = verify.size();
+    verify.close();
+    if (actualSize != expectedSize) cur.ioFailures |= SEG_SIZE_FAILED;
+    if (actualSize != expectedSize)
+      Serial.printf("[SD-SEGMENT CORRUPT] seg=%08lu expected_size=%lu actual_size=%lu difference=%ld; "
+                    "verified after close; a saved clip using this segment will fail to download\n",
+                    (unsigned long)cur.id, (unsigned long)expectedSize, (unsigned long)actualSize,
+                    (long)actualSize - (long)expectedSize);
+  }
+
   File ix = SD.open(idxPath(cur.id), FILE_WRITE);         // packet table for the server
-  if (ix) { ix.write((uint8_t *)curIdx.data(), curIdx.size() * sizeof(SegPkt)); ix.close(); }
+  size_t idxWanted = curIdx.size() * sizeof(SegPkt);
+  errno = 0;
+  size_t idxWrote = ix ? ix.write((uint8_t *)curIdx.data(), idxWanted) : 0;
+  int idxErrno = errno;
+  if (!ix || idxWrote != idxWanted) cur.ioFailures |= SEG_INDEX_FAILED;
+  if (idxWrote != idxWanted)
+    Serial.printf("[SD-INDEX ERROR] seg=%08lu file=%s wanted=%u wrote=%u open=%s errno=%d (%s)\n",
+                  (unsigned long)cur.id, idxPath(cur.id).c_str(), (unsigned)idxWanted,
+                  (unsigned)idxWrote, ix ? "yes" : "no", idxErrno,
+                  idxErrno ? strerror(idxErrno) : "not set");
+  if (ix) ix.close();
 
   segs.push_back(cur);
   processSaves(cur.lastTs);
@@ -847,6 +929,7 @@ void recoverCard() {
 
 SemaphoreHandle_t idxMux;
 std::map<uint32_t, std::shared_ptr<ClipIdx>> idxCache;     // small LRU-ish cache
+std::map<uint32_t, bool> validatedClips;                  // successful download preflights only
 #define IDX_CACHE_MAX 8                                   // ~110 KB PSRAM per 60 s clip
 
 // packet table for one segment: the .idx sidecar, or a scan of the .cap file
@@ -984,7 +1067,7 @@ std::shared_ptr<ClipIdx> getClip(uint32_t id, const char **err) {
 std::map<uint32_t, ClipSummary> summaries;                 // every clip seen this boot; ~40 B each
 
 void dropClip(uint32_t id) {
-  xSemaphoreTake(idxMux, portMAX_DELAY); idxCache.erase(id); summaries.erase(id); xSemaphoreGive(idxMux);
+  xSemaphoreTake(idxMux, portMAX_DELAY); idxCache.erase(id); summaries.erase(id); validatedClips.erase(id); xSemaphoreGive(idxMux);
 }
 
 // Size/duration for the listing: RAM, else the .sum file, else index it once.
@@ -1035,8 +1118,24 @@ bool clipRead(const ClipIdx &c, uint64_t off, uint8_t *dst, size_t n, SegReader 
       memcpy(dst, ph + rel, k);
     } else {
       uint32_t pr = rel - 12;
+      if (pr >= q.len) {
+        Serial.printf("[CLIP-INDEX ERROR] clip=%04lu clip_byte=%llu packet=%lu/%lu packet_out=%lu "
+                      "packet_len=%lu relative_payload_byte=%lu; byte is outside indexed packet\n",
+                      (unsigned long)c.id, (unsigned long long)off, (unsigned long)lo,
+                      (unsigned long)c.n, (unsigned long)q.out, (unsigned long)q.len, (unsigned long)pr);
+        return false;
+      }
       k = min(n, (size_t)(q.len - pr));
-      if (!r.readAt(q.seg, q.src + pr, dst, k)) return false;
+      if (!r.readAt(q.seg, q.src + pr, dst, k)) {
+        Serial.printf("[CLIP-READ ERROR] clip=%04lu clip_byte=%llu packet=%lu/%lu type=%s "
+                      "packet_out=%lu packet_len=%lu seg=%08lu indexed_src=%lu payload_offset=%lu read_bytes=%u\n",
+                      (unsigned long)c.id, (unsigned long long)off, (unsigned long)lo,
+                      (unsigned long)c.n, q.type == PKT_JPEG ? "JPEG" : q.type == PKT_PCM ? "PCM" : "unknown",
+                      (unsigned long)q.out, (unsigned long)q.len, (unsigned long)q.seg,
+                      (unsigned long)q.src, (unsigned long)pr, (unsigned)k);
+        r.printError("[CLIP-READ ERROR]");
+        return false;
+      }
     }
     dst += k; off += k; n -= k;
   }
@@ -1058,6 +1157,7 @@ String statusJson() {
   j += "\"battery_pct\":100,";                               // TODO: Clarence's battery ADC
   j += "\"battery_mv\":4100,";
   j += "\"storage_free_mb\":" + String((unsigned long)storageFreeMb) + ",";
+  j += "\"storage_free_at_boot\":true,";
   j += "\"storage_total_mb\":" + String((unsigned long)storageTotalMb) + ",";
   j += "\"dropped_frames\":" + String((unsigned long)dropped) + ",";
   j += "\"clock_unix_ms\":" + String((long long)nowUnixMs()) + ",";
@@ -1180,6 +1280,7 @@ static const char *statusLine(int code) {
     case 200: return "200 OK"; case 206: return "206 Partial Content";
     case 400: return "400 Bad Request"; case 404: return "404 Not Found";
     case 416: return "416 Range Not Satisfiable"; case 500: return "500 Internal Server Error";
+    case 422: return "422 Unprocessable Content";
     default:  return "503 Service Unavailable";
   }
 }
@@ -1233,6 +1334,25 @@ static esp_err_t hTime(httpd_req_t *req) {
   return sendJson(req, 200, statusJson());
 }
 
+// If both data/index and cached summary are unavailable, retain a gallery entry
+// from the original manifest. Its size/duration describe the intended recording;
+// download preflight supplies the actual failure. Never persist this fallback.
+static bool manifestSummary(uint32_t id, ClipSummary &sm) {
+  File f = SD.open(clipPath(id, "json"));
+  if (!f) return false;
+  size_t n = f.size();
+  String txt = f.readString(); f.close();
+  if (txt.length() != n) return false;
+  int64_t bytes = jnum(txt, "total_bytes", -1);
+  int64_t start = jnum(txt, "start_us", -1), end = jnum(txt, "end_us", -1);
+  if (bytes <= 0 || end < start) return false;
+  sm = {}; sm.magic = CLIP_SUMMARY_MAGIC; sm.id = id;
+  sm.bytes = bytes; sm.durationMs = (end - start) / 1000; sm.fps = TARGET_FPS;
+  sm.boot = (uint32_t)jnum(txt, "boot", 0);
+  sm.pressUs = jnum(txt, "press_us", end); sm.unixAtPress = jnum(txt, "unix_ms", 0);
+  return true;
+}
+
 static esp_err_t hClips(httpd_req_t *req) {
   std::vector<uint32_t> ids;
   File d = SD.open("/caps/clips");
@@ -1248,9 +1368,10 @@ static esp_err_t hClips(httpd_req_t *req) {
     const char *err = "";
     ClipSummary sm;
     bool known = summaries.count(id);
-    if (!getSummary(id, sm, &err)) continue;
-    if (!known) built++;
-    pinClipTime(sm);
+    bool indexed = getSummary(id, sm, &err);
+    if (!indexed && !manifestSummary(id, sm)) continue;
+    if (indexed && !known) built++;
+    if (indexed) pinClipTime(sm);
     if (!first) j += ",";
     j += clipJson(sm);
     first = false;
@@ -1261,7 +1382,16 @@ static esp_err_t hClips(httpd_req_t *req) {
   return sendJson(req, 200, j);
 }
 
+#include "clip_preflight.h"
+
 static esp_err_t serveClipWith(httpd_req_t *req, uint32_t id, uint8_t *out, size_t outCap, SegReader &rdr) {
+  String reason;
+  int validation = validateClipStorage(id, reason);
+  if (validation != 200) {
+    const char *code = validation == 422 ? "clip_corrupt" : validation == 404 ? "clip_not_found" : "storage_error";
+    Serial.printf("[CLIP-PREFLIGHT %04lu] %s: %s\n", (unsigned long)id, code, reason.c_str());
+    return sendErr(req, validation, code, reason.c_str());
+  }
   const char *err = "";
   auto c = getClip(id, &err);
   if (!c) return sendErr(req, errCode(err), err, "could not open clip");
@@ -1293,7 +1423,14 @@ static esp_err_t serveClipWith(httpd_req_t *req, uint32_t id, uint8_t *out, size
                     "HTTP/1.1 %s\r\nContent-Type: application/x-capsure-clip\r\nContent-Length: %llu\r\n"
                     "Accept-Ranges: bytes\r\n%s\r\n",
                     partial ? "206 Partial Content" : "200 OK", (unsigned long long)len, cr);
-  if (!sendAll(req, (uint8_t *)hdr, hl)) return ESP_FAIL;
+  errno = 0;
+  if (!sendAll(req, (uint8_t *)hdr, hl)) {
+    int sendErrno = errno;
+    Serial.printf("[httpd-sd %04lu] socket failed while sending response header for range %llu-%llu; "
+                  "errno=%d (%s)\n", (unsigned long)id, (unsigned long long)start,
+                  (unsigned long long)end, sendErrno, sendErrno ? strerror(sendErrno) : "not set");
+    return ESP_FAIL;
+  }
 
   XferStats x;
   snprintf(x.what, sizeof x.what, "httpd-sd %04lu", (unsigned long)id);
@@ -1306,11 +1443,26 @@ static esp_err_t serveClipWith(httpd_req_t *req, uint32_t id, uint8_t *out, size
     size_t k = min((uint64_t)outCap, left);
     int64_t a = esp_timer_get_time();
     if (!clipRead(*c, off, out, k, rdr)) {
-      Serial.printf("[%s] SD read failed at byte %llu (too many open files? card busy?)\n", x.what, (unsigned long long)off);
+      Serial.printf("[%s] abort reason=SD_READ clip_byte=%llu request_range=%llu-%llu "
+                    "request_elapsed=%.2f s bytes_sent=%llu\n", x.what,
+                    (unsigned long long)off, (unsigned long long)start, (unsigned long long)end,
+                    (esp_timer_get_time() - t0) / 1e6, (unsigned long long)x.bytes);
       x.ok = false; break;
     }
     int64_t b = esp_timer_get_time();
-    if (!sendAll(req, out, k)) { x.ok = false; break; }
+    if (b - a > 1000000)
+      Serial.printf("[%s] SLOW SD READ clip_byte=%llu bytes=%u took %.2f s; app range timeout is 15 s\n",
+                    x.what, (unsigned long long)off, (unsigned)k, (b - a) / 1e6);
+    errno = 0;
+    if (!sendAll(req, out, k)) {
+      int sendErrno = errno;
+      Serial.printf("[%s] abort reason=SOCKET_SEND clip_byte=%llu request_range=%llu-%llu "
+                    "request_elapsed=%.2f s bytes_sent=%llu errno=%d (%s); client disconnected or timed out\n",
+                    x.what, (unsigned long long)off, (unsigned long long)start, (unsigned long long)end,
+                    (esp_timer_get_time() - t0) / 1e6, (unsigned long long)x.bytes,
+                    sendErrno, sendErrno ? strerror(sendErrno) : "not set");
+      x.ok = false; break;
+    }
     int64_t e = esp_timer_get_time();
     x.sdUs += b - a; x.sendUs += e - b;
     x.maxSdUs = max(x.maxSdUs, b - a); x.maxSendUs = max(x.maxSendUs, e - b);
@@ -1970,7 +2122,9 @@ void applySpeed() {
   if (!s) return;
   s->set_xclk(s, LEDC_TIMER_0, camXclkMhz);
   s->set_quality(s, camJpegQ);
-  if (isOV5640) {
+  // The custom timing below was tuned for 1280x720. VGA must keep the sensor
+  // driver's normal timing; applying HD HTS/VTS values at VGA can stop frames.
+  if (isOV5640 && CAM_FRAMESIZE == FRAMESIZE_HD) {
     // Same call the driver makes for JPEG at 1280x720, with our multiplier and
     // divider. When throttled for heat, a slower clock (see THERM_PLL_MUL).
     int mul = camPllMul ? camPllMul : 200;
@@ -1998,10 +2152,9 @@ void applySpeed() {
       s->set_reg(s, 0x3C00, 0x04, camBand == 50 ? 0x04 : camBand == 60 ? 0x00 : 0x04);   // bit 2: 50 Hz
     }
   }
-  Serial.printf("camera speed: xclk %d MHz, pll x%d, pclk /%d, line %d, frame %d lines, max exposure %d lines, band %d, jpeg q %d%s\n",
-                camXclkMhz, camPllMul ? camPllMul : 200, camPclkDiv ? camPclkDiv : 4, camHts ? camHts : 2644, camVts ? camVts : 744,
-                camMaxExp ? camMaxExp : camVts ? camVts - 8 : 984,
-                camBand, camJpegQ, isOV5640 ? "" : " (not an OV5640: only xclk and q apply)");
+  Serial.printf("camera speed: xclk %d MHz, %s, jpeg q %d\n", camXclkMhz,
+                isOV5640 && CAM_FRAMESIZE == FRAMESIZE_HD ? "custom HD timing" : "sensor driver timing",
+                camJpegQ);
   if (thermalLevel) Serial.printf("  THROTTLED for heat: sensor PLL x%d\n", THERM_PLL_MUL);
 }
 
@@ -2111,8 +2264,9 @@ void setup() {
   }
 
   SPI.begin(7, 8, 9, 21);
-  // A card interrupted mid-write (e.g. by a re-upload) can refuse the first try,
-  // and some cards are flaky at 40 MHz over SPI. Retry, slowing down each time.
+  // A card interrupted mid-write (e.g. by a re-upload) can refuse the first try.
+  // Try the normal 40 MHz bus first, then retry at progressively lower speeds
+  // if the card or wiring cannot mount reliably.
   const uint32_t sdHz[] = {40000000, 20000000, 10000000, 4000000};
   bool sdOk = false;
   for (int attempt = 0; attempt < 8 && !sdOk; attempt++) {
@@ -2131,8 +2285,10 @@ void setup() {
   wbuf = (uint8_t *)malloc(WBUF_SIZE);
   curIdx.reserve(256);
   recoverCard();
-  storageTotalMb = SD.totalBytes() / (1024 * 1024);
-  storageFreeMb = (SD.totalBytes() - SD.usedBytes()) / (1024 * 1024);
+  // Snapshot before capture starts. FAT free-space queries can block for seconds.
+  uint64_t totalBytes = SD.totalBytes(), usedBytes = SD.usedBytes();
+  storageTotalMb = totalBytes / (1024 * 1024);
+  storageFreeMb = (totalBytes >= usedBytes ? totalBytes - usedBytes : 0) / (1024 * 1024);
 
   camera_config_t c = {};
   c.pin_pwdn = -1; c.pin_reset = -1; c.pin_xclk = 10;
@@ -2311,7 +2467,7 @@ void loop() {
 
   // buffer_healthy = no drops in the last 60 s (12 x 5 s samples)
   static uint32_t dropHist[12] = {0}; static int hi = 0;
-  static uint32_t lastPrint = 0, lastF = 0, lastA = 0, lastStorage = 0;
+  static uint32_t lastPrint = 0, lastF = 0, lastA = 0;
   if (millis() - lastPrint >= 5000) {
     uint32_t f = framesCaptured, a = audioBlocks, d = dropped, sf = sensorFrames;
     static uint32_t lastSF = 0;
@@ -2330,12 +2486,6 @@ void loop() {
                   tableDetected ? "YES" : "no", greenPermille / 10.0, recordingActive ? "REC" : "paused", apOn ? "on" : "off",
                   chipTempC, thermalLevel ? " THROTTLED" : "");
     lastF = f; lastA = a; lastSF = sf; lastPrint = millis(); worstWrite = 0;
-  }
-  if (millis() - lastStorage >= 30000) {                    // f_getfree can be slow; keep it off the hot paths
-    uint32_t s0 = millis();
-    storageFreeMb = (SD.totalBytes() - SD.usedBytes()) / (1024 * 1024);
-    if (millis() - s0 > 500) Serial.printf("[slow] SD free-space check took %lu ms\n", (unsigned long)(millis() - s0));
-    lastStorage = millis();
   }
   delay(10);
 }

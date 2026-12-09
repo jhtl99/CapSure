@@ -8,17 +8,19 @@
 #include "esp_heap_caps.h"
 #include <esp_http_server.h>
 #include "esp_camera.h"
+#include <errno.h>
+#include <string.h>
 
 #define IO_BUF (16 * 1024)      // SD read buffer and socket send buffer, each
 
-struct __attribute__((packed)) PktHdr { uint8_t type; uint8_t rsv[3]; int64_t ts; uint32_t len; };   // 16 B
-struct __attribute__((packed)) SegHdr { char magic[8]; uint32_t version, segId; int64_t firstTs, lastTs; uint32_t crc, packets; }; // 40 B
-struct __attribute__((packed)) SegPkt { uint8_t type; uint8_t rsv[3]; int64_t ts; uint32_t off, len; };   // 20 B, one per packet in .idx
+#include "capsure_format.h"
 struct Packet { PktHdr h; uint8_t data[]; };
 // old = recorded before this power-on. Its timestamps come from a timer that
 // restarted at 0 since, so they can't be compared with today's; old segments
 // only ever belong to the clips that already reference them.
-struct SegInfo { uint32_t id; int64_t firstTs, lastTs; uint32_t bytes, crc; uint16_t refs; bool old; };
+// Failure bits are RAM/manifest metadata only, never part of the binary formats.
+enum { SEG_WRITE_FAILED = 1, SEG_HEADER_FAILED = 2, SEG_INDEX_FAILED = 4, SEG_SIZE_FAILED = 8 };
+struct SegInfo { uint32_t id; int64_t firstTs, lastTs; uint32_t bytes, crc; uint16_t refs; bool old; uint32_t ioFailures; };
 
 // HTTP -> writer commands (clip delete)
 struct WCmd { uint32_t clipId; SemaphoreHandle_t done; bool ok; };
@@ -44,32 +46,68 @@ String segPath(uint32_t id);
 struct SegReader {
   File f; uint32_t seg = 0; bool open = false;
   uint8_t *buf; uint32_t cap, bufStart = 0, bufLen = 0;
+  const char *errorOp = "none";
+  uint32_t errorSeg = 0, errorRequestPos = 0, errorRequestBytes = 0;
+  uint32_t errorAt = 0, errorDelivered = 0, errorFileSize = 0, errorElapsedMs = 0;
+  int errorErrno = 0;
   SegReader(uint32_t size = IO_BUF) : cap(size) { buf = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL); }
   void close() { if (open) f.close(); open = false; bufLen = 0; }
+  void clearError() {
+    errorOp = "none"; errorSeg = errorRequestPos = errorRequestBytes = 0;
+    errorAt = errorDelivered = errorFileSize = errorElapsedMs = 0; errorErrno = 0;
+  }
+  bool fail(const char *op, uint32_t s, uint32_t requestPos, size_t requestBytes,
+            uint32_t at, size_t delivered, uint32_t fileSize, int err, uint32_t startedMs) {
+    errorOp = op; errorSeg = s; errorRequestPos = requestPos; errorRequestBytes = requestBytes;
+    errorAt = at; errorDelivered = delivered; errorFileSize = fileSize;
+    errorErrno = err; errorElapsedMs = millis() - startedMs;
+    return false;
+  }
+  void printError(const char *prefix) const {
+    Serial.printf("%s SD op=%s seg=%08lu file=%s request_pos=%lu request_bytes=%lu "
+                  "failed_at=%lu delivered=%lu file_size=%lu elapsed=%lu ms errno=%d (%s)\n",
+                  prefix, errorOp, (unsigned long)errorSeg, segPath(errorSeg).c_str(),
+                  (unsigned long)errorRequestPos, (unsigned long)errorRequestBytes,
+                  (unsigned long)errorAt, (unsigned long)errorDelivered,
+                  (unsigned long)errorFileSize, (unsigned long)errorElapsedMs,
+                  errorErrno, errorErrno ? strerror(errorErrno) : "not set");
+  }
   bool readAt(uint32_t s, uint32_t pos, uint8_t *dst, size_t n) {
+    clearError();
+    uint32_t startedMs = millis(), requestPos = pos;
+    size_t requestBytes = n, delivered = 0;
+    if (!buf) return fail("allocate_buffer", s, requestPos, requestBytes, pos, 0, 0, ENOMEM, startedMs);
     if (!open || s != seg) {
       close();
+      errno = 0;
       f = SD.open(segPath(s));
-      if (!f) return false;
+      if (!f) return fail("open", s, requestPos, requestBytes, pos, 0, 0, errno, startedMs);
       open = true; seg = s;
     }
+    uint32_t fileSize = f.size();
+    if ((uint64_t)pos + n > fileSize)
+      return fail("past_eof", s, requestPos, requestBytes, pos, 0, fileSize, 0, startedMs);
     while (n) {
       size_t k;
       if (bufLen && pos >= bufStart && pos < bufStart + bufLen) {
         k = min(n, (size_t)(bufStart + bufLen - pos));
         memcpy(dst, buf + (pos - bufStart), k);
       } else if (n >= cap) {                                // big JPEG: straight into the send buffer
-        if (!f.seek(pos)) return false;
+        errno = 0;
+        if (!f.seek(pos)) return fail("seek_direct", s, requestPos, requestBytes, pos, delivered, fileSize, errno, startedMs);
+        errno = 0;
         k = f.read(dst, n);
-        if (!k) return false;
+        if (!k) return fail("read_direct", s, requestPos, requestBytes, pos, delivered, fileSize, errno, startedMs);
       } else {
-        if (!f.seek(pos)) return false;
+        errno = 0;
+        if (!f.seek(pos)) return fail("seek_buffered", s, requestPos, requestBytes, pos, delivered, fileSize, errno, startedMs);
+        errno = 0;
         bufLen = f.read(buf, cap);
         bufStart = pos;
-        if (!bufLen) return false;
+        if (!bufLen) return fail("read_buffered", s, requestPos, requestBytes, pos, delivered, fileSize, errno, startedMs);
         continue;
       }
-      dst += k; pos += k; n -= k;
+      dst += k; pos += k; n -= k; delivered += k;
     }
     return true;
   }

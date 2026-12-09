@@ -128,7 +128,7 @@ export function SettingsScreen({
 
         <Row label="Battery" value={`${status.battery_pct}%`} tone={batteryTone} />
         <Row label="Buffer" value={`${status.buffer_seconds}s rolling`} />
-        <Row label="Storage free" value={`${status.storage_free_mb} MB`} />
+        <Row label={status.storage_free_at_boot ? 'Free at startup' : 'Storage free'} value={`${status.storage_free_mb} MB`} />
         <Row
           label="Clock"
           value={status.clock_set ? 'Set from this phone' : 'Not set yet'}
@@ -148,7 +148,7 @@ export function SettingsScreen({
       <Card>
         <Text style={type.heading}>Hat storage</Text>
         <Row label="Clips on the hat" value={`${onHat.length} (${onlyOnHat} not on this phone)`} />
-        <Row label="Free" value={`${status.storage_free_mb} of ${status.storage_total_mb} MB`} />
+        <Row label={status.storage_free_at_boot ? 'Free at startup' : 'Free'} value={`${status.storage_free_mb} of ${status.storage_total_mb} MB`} />
         {wipe ? (
           <Text style={type.body}>{wipe.total ? `Deleting ${wipe.done} of ${wipe.total}…` : 'Checking the hat…'}</Text>
         ) : wipeMsg ? (

@@ -49,7 +49,20 @@ client may receive `503`.
 ```
 
 Error codes in use: `bad_request`, `clip_not_found`, `busy`, `storage_error`,
-`not_ready`.
+`not_ready`, `clip_corrupt`.
+
+`clip_corrupt` uses HTTP 422. Before a clip download sends payload bytes, the
+firmware checks segment sizes, finalized headers, index bounds and persisted
+recording failures. Its message identifies the failing segment and check.
+The clip stays listed and manually retryable; clients must not treat this as
+loss of Wi-Fi or retry it automatically on reconnect. Uncertain SD open/read
+failures use `storage_error` (HTTP 500). Validation does not scan payload CRCs;
+I/O failures arising after a successful preflight can still interrupt a stream.
+
+New manifests may include per-segment `io_failures`, a bitmask: 1=data write,
+2=header write/seek, 4=index write, 8=closed-file size mismatch. Missing means
+no recorded failure metadata, not a guarantee of integrity. Existing manifests
+and binary segment/index formats are unchanged.
 
 ---
 
@@ -80,6 +93,9 @@ connection screen.
 ```
 
 - `recording` — capture pipeline is running and the ring buffer is filling.
+- `storage_free_at_boot` — optional boolean. When true, `storage_free_mb` is a
+  startup snapshot after recovery, not a live remaining-space reading. Display
+  “Free at startup”. Omitted by older firmware. No periodic FAT space scans run.
 - `buffer_healthy` — no frame drops in the last 60 s. This is the field that backs
   our ">99% reliability" requirement; the app surfaces it as a warning.
 - `dropped_frames` — cumulative since boot. Should stay at 0. Non-zero is a bug.
