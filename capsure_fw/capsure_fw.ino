@@ -184,7 +184,7 @@ QueueHandle_t pktQ;
 portMUX_TYPE qMux = portMUX_INITIALIZER_UNLOCKED, saveMux = portMUX_INITIALIZER_UNLOCKED;
 volatile size_t queuedBytes = 0, peakQueued = 0;
 volatile uint32_t sensorFrames = 0;      // every frame the camera delivered, kept or not
-volatile uint32_t dropped = 0, framesCaptured = 0, audioBlocks = 0, worstWrite = 0, writeErrors = 0;
+volatile uint32_t dropped = 0, framesCaptured = 0, audioBlocks = 0, worstWrite = 0, writeErrors = 0, writeRetries = 0;
 volatile int unprotCount = 0;
 volatile bool listReq = false;
 volatile int64_t btnT = 0; volatile bool btnFlag = false;
@@ -579,6 +579,32 @@ void detectTask(void *) {
 }
 
 // ------------------------- writer side -------------------------
+// A failed f_write leaves FatFS's sticky error flag set on the handle, so every
+// later write (and the header rewrite in closeSeg) on that handle fails too:
+// one bus glitch used to cost the rest of the 2 s segment. On a short write,
+// close the handle, reopen the file read/write, seek back to where this buffer
+// belongs and write it again. Seeking past a shorter file extends it, so the
+// .idx offsets stay right even if an earlier buffer was lost.
+static bool wflushRetry(size_t wanted) {
+  uint32_t target = sizeof(SegHdr) + cur.bytes - wanted;   // where this buffer starts in the file
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    if (segFile) segFile.close();
+    vTaskDelay(pdMS_TO_TICKS(5 * attempt));                 // let the card finish whatever it was doing
+    errno = 0;
+    segFile = SD.open(segPath(cur.id), "r+");
+    if (!segFile) continue;
+    if (!segFile.seek(target)) continue;
+    if (segFile.write(wbuf, wanted) == wanted) {
+      writeRetries++;
+      Serial.printf("[SD-WRITE RETRY OK] seg=%08lu pos=%lu %u bytes rewritten on attempt %d (retries so far %lu)\n",
+                    (unsigned long)cur.id, (unsigned long)target, (unsigned)wanted, attempt,
+                    (unsigned long)writeRetries);
+      return true;
+    }
+  }
+  return false;
+}
+
 void wflush() {
   if (!wlen) return;
   uint32_t t = millis();
@@ -587,16 +613,16 @@ void wflush() {
   errno = 0;
   size_t wrote = segFile ? segFile.write(wbuf, wanted) : 0;
   int writeErrno = errno;
-  if (wrote != wanted) {
+  if (wrote != wanted && !wflushRetry(wanted)) {
     cur.ioFailures |= SEG_WRITE_FAILED;
     writeErrors++;
     // Do not flood Serial on a failing card: print the first ten failures and
-    // then every 25th. The buffer is still discarded by the current recorder,
-    // so this segment may contain a hole and must be treated as suspect.
+    // then every 25th. The retry failed too, so the buffer is discarded and
+    // this segment may contain a hole and must be treated as suspect.
     if (writeErrors <= 10 || writeErrors % 25 == 0) {
       uint32_t actualSize = segFile ? segFile.size() : 0;
       Serial.printf("[SD-WRITE ERROR #%lu] seg=%08lu file=%s pos=%lu wanted=%u wrote=%u "
-                    "file_size_now=%lu elapsed=%lu ms open=%s errno=%d (%s); BUFFER DISCARDED, SEGMENT MAY BE CORRUPT\n",
+                    "file_size_now=%lu elapsed=%lu ms open=%s errno=%d (%s); RETRY FAILED, BUFFER DISCARDED, SEGMENT MAY BE CORRUPT\n",
                     (unsigned long)writeErrors, (unsigned long)cur.id, segPath(cur.id).c_str(),
                     (unsigned long)pos, (unsigned)wanted, (unsigned)wrote,
                     (unsigned long)actualSize, (unsigned long)(millis() - t), segFile ? "yes" : "no",
@@ -2265,9 +2291,12 @@ void setup() {
 
   SPI.begin(7, 8, 9, 21);
   // A card interrupted mid-write (e.g. by a re-upload) can refuse the first try.
-  // Try the normal 40 MHz bus first, then retry at progressively lower speeds
-  // if the card or wiring cannot mount reliably.
-  const uint32_t sdHz[] = {40000000, 20000000, 10000000, 4000000};
+  // Start at 20 MHz and retry at progressively lower speeds if it won't mount.
+  // Not 40 MHz: SD cards in SPI mode are only specified to 25 MHz (the library
+  // never switches them to high-speed mode), and pins 7/8/9 go through the
+  // GPIO matrix rather than the fast SPI IOMUX pins. 40 MHz mounted fine but
+  // failed under sustained recording writes. 480p needs ~0.6 MB/s; 20 MHz is plenty.
+  const uint32_t sdHz[] = {20000000, 10000000, 4000000, 4000000};
   bool sdOk = false;
   for (int attempt = 0; attempt < 8 && !sdOk; attempt++) {
     uint32_t hz = sdHz[min(attempt / 2, 3)];
@@ -2480,9 +2509,9 @@ void loop() {
     if (lastPrint == 0 || secs < 1) secs = 5;
     if (secs > 7) Serial.printf("[slow] status line late: %.1f s since the last one (longest loop() gap %lu ms)\n", secs, (unsigned long)worstGap);
     worstGap = 0;
-    Serial.printf("sensor %.1f fps | fps %.1f | audio %.0f blk/s | queue peak %u KB | dropped %lu | worst write %lu ms | rolling %d segs | errors %lu | table %s (green %.1f%%) | %s | wifi %s | chip %.0f C%s\n",
+    Serial.printf("sensor %.1f fps | fps %.1f | audio %.0f blk/s | queue peak %u KB | dropped %lu | worst write %lu ms | rolling %d segs | errors %lu (retried ok %lu) | table %s (green %.1f%%) | %s | wifi %s | chip %.0f C%s\n",
                   (sf - lastSF) / secs, (f - lastF) / secs, (a - lastA) / secs, (unsigned)(peakQueued / 1024),
-                  (unsigned long)d, (unsigned long)worstWrite, unprotCount, (unsigned long)writeErrors,
+                  (unsigned long)d, (unsigned long)worstWrite, unprotCount, (unsigned long)writeErrors, (unsigned long)writeRetries,
                   tableDetected ? "YES" : "no", greenPermille / 10.0, recordingActive ? "REC" : "paused", apOn ? "on" : "off",
                   chipTempC, thermalLevel ? " THROTTLED" : "");
     lastF = f; lastA = a; lastSF = sf; lastPrint = millis(); worstWrite = 0;
