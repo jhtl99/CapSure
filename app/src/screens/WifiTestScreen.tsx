@@ -6,7 +6,8 @@ import { DEVICE_URL, DOWNLOAD_PARALLEL } from '../config';
 import { DeviceClient } from '../device/client';
 import { CHUNK_TIMEOUT_MS, transferRemaining } from '../device/transfer';
 import { Button, Card, Row } from '../ui/components';
-import { colors, space, type } from '../ui/theme';
+import { space } from '../ui/theme';
+import { useTheme, themedStyles } from '../ui/ThemeProvider';
 
 /**
  * Raw link test against the hat, no DeviceClient involved.
@@ -37,6 +38,8 @@ function errText(e: unknown): string {
 }
 
 export function WifiTestScreen({ onBack }: { onBack: () => void }) {
+  const styles = useStyles();
+  const { type } = useTheme();
   const [log, setLog] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [best, setBest] = useState<number | null>(null);
@@ -238,7 +241,7 @@ export function WifiTestScreen({ onBack }: { onBack: () => void }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   container: {
     padding: space.lg,
     paddingTop: space.xl,
@@ -246,4 +249,4 @@ const styles = StyleSheet.create({
     gap: space.md,
     backgroundColor: colors.bg,
   },
-});
+}));

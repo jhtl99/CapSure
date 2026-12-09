@@ -21,7 +21,8 @@ import { saveToPhotos } from '../player/saveToPhotos';
 import type { PreparedClip, PrepareProgress } from '../player/prepare';
 import { Banner, Button, Card, Progress, Row } from '../ui/components';
 import { ClipThumb } from '../ui/ClipThumb';
-import { colors, formatDuration, radius, space, type } from '../ui/theme';
+import { formatDuration, radius, space } from '../ui/theme';
+import { useTheme, themedStyles } from '../ui/ThemeProvider';
 import { longWhen } from '../ui/when';
 
 const SWIPE_PX = 56;
@@ -39,6 +40,8 @@ export function PlayerScreen({
   startKey: string;
   onBack: () => void;
 }) {
+  const styles = useStyles();
+  const { colors, type } = useTheme();
   const lib = useLibrary();
   // Only clips still in the library; one removed meanwhile just drops out.
   const list = keys.filter((k) => lib[k]);
@@ -116,6 +119,7 @@ function Neighbor({
   emphasize: number;
   onPress?: () => void;
 }) {
+  const styles = useStyles();
   const { client } = useConnection();
   if (!entry || !onPress) {
     return <View style={styles.neighborSlot} />;
@@ -139,6 +143,8 @@ function Neighbor({
 }
 
 function ClipStage({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const styles = useStyles();
+  const { type } = useTheme();
   const { downloads } = useStores();
   const { client, phase } = useConnection();
   const job = useDownloads()[entry.key];
@@ -158,7 +164,7 @@ function ClipStage({ entry, onBack }: { entry: LibraryEntry; onBack: () => void 
         {job?.state === 'queued' ? <Text style={type.dim}>Waiting for another clip to finish.</Text> : null}
         {job?.state === 'failed' && job.error ? (
           <Banner tone={job.retryOnConnect ? 'warn' : 'bad'}>
-            {job.retryOnConnect ? 'Paused. It picks up again as soon as the hat is back.' : job.error}
+            {job.retryOnConnect && !canFetch ? 'Reconnect your hat to resume.' : job.error}
           </Banner>
         ) : null}
         {!canFetch && !busy ? (
@@ -187,6 +193,8 @@ function ClipStage({ entry, onBack }: { entry: LibraryEntry; onBack: () => void 
  * play it, so this is the system player rather than the CAPS1 frame clock.
  */
 function MovPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const styles = useStyles();
+  const { type } = useTheme();
   const meta = entry.meta;
   const file = localClipFile(meta);
   const player = useVideoPlayer(file.uri, (p) => {
@@ -235,6 +243,7 @@ function MovPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void 
 
 /** "‹ Clips" plus the shot's time, at the top of every player state. */
 function TopBar({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const styles = useStyles();
   return (
     <View style={styles.topBar}>
       <Pressable onPress={onBack} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back to clips">
@@ -284,6 +293,7 @@ type Speed = (typeof SPEEDS)[number];
 
 /** A seek bar you can tap or drag, sized from its own layout. */
 function Scrubber({ fraction, onSeek }: { fraction: number; onSeek: (f: number, done: boolean) => void }) {
+  const styles = useStyles();
   const width = useRef(1);
   const startX = useRef(0);
   const onSeekRef = useRef(onSeek);
@@ -338,6 +348,8 @@ function Scrubber({ fraction, onSeek }: { fraction: number; onSeek: (f: number, 
  * audio helps no one. Frame steps pause and move exactly one frame.
  */
 function CapPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void }) {
+  const styles = useStyles();
+  const { colors, type } = useTheme();
   const meta = entry.meta;
   const [prepared, setPrepared] = useState<PreparedClip | null>(null);
   const [progress, setProgress] = useState<PrepareProgress | null>(null);
@@ -534,7 +546,6 @@ function CapPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void 
       <Scrubber fraction={fraction} onSeek={seek} />
       <View style={styles.timeRow}>
         <Text style={type.mono}>{formatDuration(elapsedMs)}</Text>
-        <Text style={type.mono}>{`frame ${frame + 1} / ${nFrames}`}</Text>
         <Text style={type.mono}>{formatDuration(prepared.durationMs)}</Text>
       </View>
 
@@ -591,7 +602,7 @@ function CapPlayer({ entry, onBack }: { entry: LibraryEntry; onBack: () => void 
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   screen: { flex: 1 },
   reel: {
     flexDirection: 'row',
@@ -639,7 +650,7 @@ const styles = StyleSheet.create({
     flex: 1.3, borderRadius: radius.sm, backgroundColor: colors.accent,
     alignItems: 'center', justifyContent: 'center', minHeight: 46,
   },
-  playBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  playBtnText: { color: colors.onAccent, fontSize: 16, fontWeight: '700' },
   speeds: { flexDirection: 'row', gap: space.sm, justifyContent: 'center', marginTop: space.xs },
   speedChip: {
     paddingHorizontal: 14, paddingVertical: 6, borderRadius: 999,
@@ -661,4 +672,4 @@ const styles = StyleSheet.create({
   },
   frame: { width: '100%', height: '100%' },
   timeRow: { flexDirection: 'row', justifyContent: 'space-between' },
-});
+}));

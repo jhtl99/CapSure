@@ -1,7 +1,11 @@
 import type { LibraryEntry } from '../store/library';
 
-export function clockTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+export function clockTime(ms: number, includeSeconds = false): string {
+  return new Date(ms).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+    second: includeSeconds ? '2-digit' : undefined,
+  });
 }
 
 export function dayLabel(ms: number): string {
@@ -19,9 +23,9 @@ export function shortWhen(e: Pick<LibraryEntry, 'timeMs' | 'timeSource'>): strin
   return e.timeSource === 'before' ? `before ${clockTime(e.timeMs)}` : clockTime(e.timeMs);
 }
 
-/** "Today 8:41 PM", with the day when it is not today. */
+/** The local date and time of the button press, including seconds. */
 export function longWhen(e: Pick<LibraryEntry, 'timeMs' | 'timeSource'>): string {
   if (!e.timeMs) return 'Time unknown';
-  const t = `${dayLabel(e.timeMs)} ${clockTime(e.timeMs)}`;
+  const t = `${dayLabel(e.timeMs)} ${clockTime(e.timeMs, true)}`;
   return e.timeSource === 'before' ? `Before ${t.charAt(0).toLowerCase()}${t.slice(1)}` : t;
 }

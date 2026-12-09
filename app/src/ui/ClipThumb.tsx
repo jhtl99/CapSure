@@ -6,7 +6,8 @@ import type { DeviceClient } from '../device/client';
 import { useConnection } from '../store/AppStore';
 import { thumbUri } from '../device/thumbs';
 import type { ClipMeta } from '../device/types';
-import { colors, formatDuration } from './theme';
+import { formatDuration } from './theme';
+import { themedStyles } from './ThemeProvider';
 
 /**
  * A clip's first frame, with the duration sitting on the picture.
@@ -25,6 +26,7 @@ export function ClipThumb({
   durationMs?: number;
   style?: ViewStyle;
 }) {
+  const styles = useStyles();
   const [uri, setUri] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   // Bumps on every (re)connection, so a thumbnail that could not load with
@@ -76,7 +78,7 @@ export function ClipThumb({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   frame: {
     backgroundColor: '#000',
     overflow: 'hidden',
@@ -93,4 +95,4 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
   },
   badgeText: { color: '#fff', fontSize: 11, fontVariant: ['tabular-nums'] },
-});
+}));

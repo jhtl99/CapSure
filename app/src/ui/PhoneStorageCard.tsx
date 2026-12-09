@@ -1,20 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Text, View } from 'react-native';
+import { getTotalDiskCapacityAsync } from 'expo-file-system/legacy';
 
 import { clearAllPrepared, preparedCacheBytes } from '../player/prepare';
 import { useDownloads, useLibrary, useStores } from '../store/AppStore';
 import { Button, Card, Row } from './components';
-import { formatBytes, space, type } from './theme';
+import { formatBytes, space } from './theme';
+import { useTheme } from './ThemeProvider';
 
 /**
  * What CapSure keeps on this phone, and the buttons to clear it. Works with
  * the hat off: nothing here talks to the hat.
  */
-export function PhoneStorageCard() {
+export function PhoneStorageCard({ visible }: { visible: boolean }) {
+  const { type } = useTheme();
   const { library, downloads } = useStores();
   const lib = useLibrary();
   const jobs = useDownloads();
   const [cacheBytes, setCacheBytes] = useState(0);
+  const [capacity, setCapacity] = useState<number | null>(null);
+  const cacheMeasurement = useRef(0);
   const [note, setNote] = useState<string | null>(null);
 
   const entries = Object.values(lib);
@@ -23,17 +28,40 @@ export function PhoneStorageCard() {
   const onlyHere = local.filter((e) => !e.onHat).length;
   const downloading = Object.values(jobs).some((j) => j.state === 'active');
 
-  // Re-measure whenever the set of clips changes (opening a clip fills the cache too,
-  // which this picks up the next time the card is shown).
   useEffect(() => {
-    try {
-      setCacheBytes(preparedCacheBytes());
-    } catch {
-      setCacheBytes(0);
-    }
-  }, [lib]);
+    if (!visible) return;
+
+    let cancelled = false;
+    void getTotalDiskCapacityAsync().then(
+      (bytes) => {
+        if (!cancelled) setCapacity(Number.isFinite(bytes) && bytes > 0 ? bytes : null);
+      },
+      () => {
+        if (!cancelled) setCapacity(null);
+      }
+    );
+    return () => { cancelled = true; };
+  }, [visible]);
+
+  // Measuring walks the unpacked frame files. Refresh off the JS thread when
+  // Settings is visible, including after returning from playback.
+  useEffect(() => {
+    if (!visible) return;
+
+    const measurement = ++cacheMeasurement.current;
+    void preparedCacheBytes().then(
+      (bytes) => {
+        if (cacheMeasurement.current === measurement) setCacheBytes(bytes);
+      },
+      () => {
+        if (cacheMeasurement.current === measurement) setCacheBytes(0);
+      }
+    );
+    return () => { cacheMeasurement.current++; };
+  }, [lib, visible]);
 
   function clearCache() {
+    cacheMeasurement.current++;
     clearAllPrepared();
     setCacheBytes(0);
     setNote('Playback cache cleared. Clips unpack again the next time you open them.');
@@ -56,6 +84,7 @@ export function PhoneStorageCard() {
         onPress: () => {
           downloads.cancelQueued();
           const n = library.removeAllLocal();
+          cacheMeasurement.current++;
           clearAllPrepared();
           setCacheBytes(0);
           setNote(`Removed ${n} ${n === 1 ? 'clip' : 'clips'} from this phone.`);
@@ -70,7 +99,8 @@ export function PhoneStorageCard() {
       <Row label="Clips downloaded" value={`${local.length} of ${entries.length}`} />
       <Row label="Clip files" value={formatBytes(clipBytes)} />
       <Row label="Playback cache" value={formatBytes(cacheBytes)} />
-      <Row label="Total" value={formatBytes(clipBytes + cacheBytes)} />
+      <Row label="CapSure storage used" value={formatBytes(clipBytes + cacheBytes)} />
+      <Row label="Phone capacity" value={capacity === null ? '—' : formatBytes(capacity)} />
       {note ? <Text style={type.dim}>{note}</Text> : null}
       <View style={{ gap: space.sm }}>
         <Button

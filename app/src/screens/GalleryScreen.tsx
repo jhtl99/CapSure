@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
   FlatList,
   Pressable,
@@ -14,12 +13,12 @@ import { partialFraction } from '../device/download';
 import { useConnection, useDownloads, useLibrary, useStores } from '../store/AppStore';
 import { sortedEntries } from '../store/library';
 import type { LibraryEntry } from '../store/library';
-import { Banner } from '../ui/components';
+import { Banner, Button, Progress } from '../ui/components';
 import { ClipThumb } from '../ui/ClipThumb';
-import { ConnectionPill } from '../ui/ConnectionPill';
 import { describeError } from '../ui/messages';
-import { colors, formatBytes, radius, space, type } from '../ui/theme';
-import { clockTime, dayLabel, shortWhen } from '../ui/when';
+import { radius, space } from '../ui/theme';
+import { themedStyles, useTheme } from '../ui/ThemeProvider';
+import { clockTime, dayLabel, longWhen, shortWhen } from '../ui/when';
 
 /** Presses more than this far apart start a new session in the list. */
 const SESSION_GAP_MS = 30 * 60 * 1000;
@@ -54,12 +53,18 @@ function buildItems(entries: LibraryEntry[]): Item[] {
 }
 
 export function GalleryScreen({
+  phoneOnly,
+  onFilterChange,
   onOpenClip,
-  onOpenHat,
+  onOpenSettings,
 }: {
+  phoneOnly: boolean;
+  onFilterChange: (phoneOnly: boolean) => void;
   onOpenClip: (key: string, keys: string[]) => void;
-  onOpenHat: () => void;
+  onOpenSettings: () => void;
 }) {
+  const styles = useStyles();
+  const { type, colors } = useTheme();
   const { connection, library, downloads } = useStores();
   const conn = useConnection();
   const lib = useLibrary();
@@ -68,14 +73,22 @@ export function GalleryScreen({
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const entries = useMemo(() => sortedEntries(lib), [lib]);
-  const items = useMemo(() => buildItems(entries), [entries]);
-  const keys = useMemo(() => entries.map((e) => e.key), [entries]);
+  const phoneEntries = useMemo(() => entries.filter((e) => e.local), [entries]);
+  const visible = phoneOnly ? phoneEntries : entries;
+  const featured = visible[0];
+  const items = useMemo(() => buildItems(visible.slice(1)), [visible]);
+  const keys = useMemo(() => visible.map((e) => e.key), [visible]);
 
   const connected = conn.phase === 'connected';
-  const onPhone = entries.filter((e) => e.local).length;
-  const toFetch = entries.filter((e) => !e.local && e.onHat);
-  const notQueued = toFetch.filter((e) => !jobs[e.key] || jobs[e.key].state === 'failed');
-  const inFlight = Object.values(jobs).filter((j) => j.state !== 'failed').length;
+  const connectionLabel = connected ? 'Hat connected' : conn.phase === 'lost' ? 'Reconnecting…' : 'Connect hat';
+  const available = entries.filter((e) => !e.local && e.onHat && (!jobs[e.key] || jobs[e.key].state === 'failed'));
+  const relevantJobs = Object.values(jobs).filter((job) => lib[job.key]?.onHat && !lib[job.key]?.local);
+  const activeJob = relevantJobs.find((job) => job.state === 'active');
+  const stoppedJob = relevantJobs.find((job) => job.state === 'failed');
+  const shownJob = activeJob ?? stoppedJob;
+  const waitingCount = relevantJobs.filter((job) =>
+    job.key !== shownJob?.key && (job.state === 'queued' || job.retryOnConnect)
+  ).length;
 
   async function refresh() {
     setRefreshing(true);
@@ -130,227 +143,222 @@ export function GalleryScreen({
     ]);
   }
 
-  // A plain render function, not a component: defining a component in here
-  // would remount every thumbnail on each progress update.
-  function renderTile(e: LibraryEntry) {
+  function renderClip(e: LibraryEntry, hero = false) {
     const job = jobs[e.key];
     const active = job?.state === 'active';
     const queued = job?.state === 'queued';
-    const failed = job?.state === 'failed';
-    const resume = !e.local && !job ? partialFraction(e.meta) : 0;
-    const bar = active || queued ? job.fraction : failed ? job.fraction : resume;
+    const fraction = e.local ? 0 : (job?.fraction ?? partialFraction(e.meta));
+    const canManage = e.local || (e.onHat && connected && !active && !queued);
+    const location = e.local ? 'On this phone' : 'On the hat';
+    const action = e.local ? 'Play'
+      : active ? 'Downloading'
+      : queued ? 'Queued'
+      : !connected ? 'Connect to download'
+      : fraction > 0 ? 'Resume'
+      : job?.state === 'failed' ? 'Retry' : 'Download';
 
-    let state: string;
-    let stateColor: string = colors.textDim;
-    if (e.local) {
-      state = 'Ready to play';
-      stateColor = colors.good;
-    } else if (active) {
-      state = `Downloading ${Math.round(job.fraction * 100)}%`;
-      stateColor = colors.accent;
-    } else if (queued) {
-      state = 'Waiting to download';
-      stateColor = colors.accent;
-    } else if (failed && job.retryOnConnect) {
-      state = 'Paused · resumes when the hat is back';
-      stateColor = colors.warn;
-    } else if (failed) {
-      state = 'Download stopped · tap to retry';
-      stateColor = colors.bad;
-    } else if (!connected) {
-      state = 'On the hat · connect to download';
-    } else if (resume > 0) {
-      state = `On the hat · tap to resume (${Math.round(resume * 100)}%)`;
-    } else {
-      state = `On the hat · ${formatBytes(e.meta.bytes)}`;
+    function open() {
+      if (e.local) onOpenClip(e.key, keys);
+      else if (!connected) onOpenSettings();
+      else downloads.enqueue(e.key);
     }
 
     return (
-      <Pressable
-        key={e.key}
-        style={({ pressed }) => [styles.tile, pressed && { opacity: 0.8 }]}
-        onPress={() => {
-          if (e.local) onOpenClip(e.key, keys);
-          else if (!active && !queued) downloads.enqueue(e.key);
-        }}
-        onLongPress={() => options(e)}
-        accessibilityLabel={`Shot ${shortWhen(e)}, ${state}`}
-      >
-        <View>
-          <ClipThumb client={conn.client} meta={e.meta} durationMs={e.meta.duration_ms} style={styles.thumb} />
-          <View style={styles.timeChip}>
-            <Text style={styles.timeText}>{shortWhen(e)}</Text>
+      <View key={e.key} style={[styles.clip, hero ? styles.featured : styles.tile]}>
+        <Pressable
+          onPress={open}
+          disabled={active || queued}
+          onLongPress={canManage ? () => options(e) : undefined}
+          accessibilityRole="button"
+          accessibilityLabel={`${action} shot, ${longWhen(e)}`}
+        >
+          <ClipThumb
+            client={conn.client}
+            meta={e.meta}
+            durationMs={e.meta.duration_ms}
+            style={hero ? styles.heroThumb : styles.tileThumb}
+          />
+        </Pressable>
+        <View style={[styles.clipDetails, hero && styles.heroDetails]}>
+          <View style={styles.clipInfo}>
+            <Text style={styles.clipTitle}>{hero && !phoneOnly ? 'Latest shot' : longWhen(e)}</Text>
+            {hero && !phoneOnly ? <Text style={type.dim}>{longWhen(e)}</Text> : null}
+            <Text style={type.dim}>{location}</Text>
           </View>
-          {e.local ? (
-            <View style={styles.readyDot} />
-          ) : active || queued ? null : (
-            <View style={styles.dlBadge}>
-              <Text style={styles.dlGlyph}>↓</Text>
-            </View>
-          )}
-          {!e.local && bar > 0 ? (
-            <View style={styles.thumbTrack}>
-              <View style={[styles.thumbFill, { width: `${Math.round(bar * 100)}%` }]} />
-            </View>
-          ) : null}
+          <View style={styles.clipActions}>
+            {hero ? (
+              <Button title={action} onPress={open} disabled={active || queued} compact />
+            ) : (
+              <Pressable onPress={open} disabled={active || queued} accessibilityRole="button" style={styles.link}>
+                <Text style={active || queued ? type.dim : styles.linkText}>{action}</Text>
+              </Pressable>
+            )}
+            {canManage ? (
+              <Pressable
+                onPress={() => options(e)}
+                accessibilityRole="button"
+                accessibilityLabel={`Options for shot ${shortWhen(e)}`}
+                style={styles.menu}
+              >
+                <Text style={styles.menuText}>⋯</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
-        <Text style={[styles.state, { color: stateColor }]} numberOfLines={1}>
-          {state}
-        </Text>
-        {failed && !job.retryOnConnect && job.error ? (
-          <Text style={styles.err} numberOfLines={3}>
-            {job.error}
-          </Text>
-        ) : null}
-      </Pressable>
+      </View>
     );
   }
 
   const listError = connected && conn.listError ? describeError(conn.listError) : null;
   const shownError = refreshError ?? listError;
+  const paused = shownJob?.state === 'failed';
+  const waitingForHat = paused && !connected;
+  const percent = shownJob ? Math.round(shownJob.fraction * 100) : 0;
 
   return (
-    <View style={styles.container}>
-      <View style={styles.header}>
-        <View style={{ flex: 1, gap: 6 }}>
-          <ConnectionPill onPress={onOpenHat} />
-          <Text style={type.title}>Clips</Text>
+    <FlatList
+      data={items}
+      keyExtractor={(it) => it.key}
+      contentContainerStyle={styles.list}
+      refreshControl={
+        <RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.textDim} colors={[colors.accent]} />
+      }
+      ListHeaderComponent={
+        <View style={styles.header}>
+          <View style={styles.heading}>
+            <Text style={type.title} accessibilityRole="header">Clips</Text>
+            <Pressable onPress={onOpenSettings} accessibilityRole="button" style={styles.link}>
+              <Text style={type.dim}>{connectionLabel} ›</Text>
+            </Pressable>
+          </View>
           <Text style={type.dim}>
             {entries.length === 0
               ? 'Nothing saved yet'
-              : `${entries.length} ${entries.length === 1 ? 'shot' : 'shots'} · ${onPhone} on this phone`}
+              : `${entries.length} ${entries.length === 1 ? 'shot' : 'shots'} · ${phoneEntries.length} on this phone`}
           </Text>
-        </View>
-        {inFlight > 0 ? (
-          <Pressable
-            onPress={() => downloads.cancelQueued()}
-            style={({ pressed }) => [styles.allBtn, pressed && { opacity: 0.75 }]}
-          >
-            <ActivityIndicator size="small" color={colors.text} />
-            <Text style={styles.allText}>{inFlight > 1 ? `${inFlight} left · Stop` : 'Downloading'}</Text>
-          </Pressable>
-        ) : notQueued.length > 0 && connected ? (
-          <Pressable
-            onPress={() => downloads.enqueueAll(notQueued.map((e) => e.key))}
-            style={({ pressed }) => [styles.allBtn, pressed && { opacity: 0.75 }]}
-          >
-            <Text style={styles.allText}>{`Download all (${notQueued.length})`}</Text>
-          </Pressable>
-        ) : null}
-      </View>
 
-      {shownError ? (
-        <View style={{ marginHorizontal: space.md, marginBottom: space.sm }}>
-          <Banner tone="bad">{shownError}</Banner>
-        </View>
-      ) : null}
+          {shownJob ? (
+            <View style={[styles.queue, paused && styles.pausedQueue]}>
+              <View style={styles.queueRow}>
+                <Text style={styles.queueTitle}>
+                  {waitingForHat ? 'Waiting for the hat'
+                    : paused ? 'Download stopped'
+                    : `Downloading ${shortWhen(lib[shownJob.key])} shot`}
+                </Text>
+                <Text style={styles.linkText}>{percent}%</Text>
+              </View>
+              <Progress fraction={shownJob.fraction} />
+              {paused && shownJob.error && !waitingForHat ? <Text style={type.dim}>{shownJob.error}</Text> : null}
+              <View style={styles.queueRow}>
+                <Text style={[type.dim, styles.queueTitle]}>
+                  {waitingForHat
+                    ? shownJob.retryOnConnect ? 'Reconnect to resume' : 'Connect to retry'
+                    : paused ? (percent > 0 ? `Stopped at ${percent}%` : 'Ready to retry')
+                    : waitingCount ? `${waitingCount} waiting` : 'Saving to this phone'}
+                </Text>
+                {paused ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => waitingForHat ? onOpenSettings() : downloads.enqueue(shownJob.key)}
+                    style={styles.link}
+                  >
+                    <Text style={styles.linkText}>{waitingForHat ? 'Open Settings' : percent > 0 ? 'Resume' : 'Retry'}</Text>
+                  </Pressable>
+                ) : waitingCount ? (
+                  <Pressable accessibilityRole="button" onPress={() => downloads.cancelQueued()} style={styles.link}>
+                    <Text style={styles.linkText}>Clear waiting downloads</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
 
-      <FlatList
-        data={items}
-        keyExtractor={(it) => it.key}
-        contentContainerStyle={styles.list}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.textDim} />}
-        ListEmptyComponent={
-          <View style={styles.empty}>
-            <Text style={type.heading}>No shots saved yet</Text>
-            <Text style={type.dim}>
-              {connected
-                ? 'Press the button on the hat right after a shot. It keeps the last 60 seconds of play, and the shot shows up here on its own.'
-                : 'Connect to your hat from the Hat tab. Shots you save show up here, and stay on this phone once downloaded.'}
-            </Text>
+          <View style={styles.filters}>
+            {[false, true].map((onlyLocal) => (
+              <Pressable
+                key={String(onlyLocal)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: phoneOnly === onlyLocal }}
+                onPress={() => onFilterChange(onlyLocal)}
+                style={[styles.filter, phoneOnly === onlyLocal && styles.filterActive]}
+              >
+                <Text style={[styles.filterText, phoneOnly === onlyLocal && styles.filterTextActive]}>
+                  {onlyLocal ? 'On this phone' : 'All shots'}
+                </Text>
+              </Pressable>
+            ))}
+            {!phoneOnly && connected && available.length > 0 && !activeJob ? (
+              <Pressable
+                onPress={() => downloads.enqueueAll(available.map((e) => e.key))}
+                accessibilityRole="button"
+                style={styles.bulkAction}
+              >
+                <Text style={styles.linkText}>Download all</Text>
+              </Pressable>
+            ) : null}
           </View>
-        }
-        renderItem={({ item }) =>
-          item.kind === 'header' ? (
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>{item.title}</Text>
-              <Text style={type.dim}>{item.sub}</Text>
+
+          {shownError ? <Banner tone="bad">{shownError}</Banner> : null}
+          {featured ? renderClip(featured, true) : (
+            <View style={styles.empty}>
+              <Text style={type.heading}>{phoneOnly ? 'No downloaded clips yet' : 'No shots saved yet'}</Text>
+              <Text style={type.dim}>
+                {phoneOnly
+                  ? 'Download a clip to play it here when the hat is away.'
+                  : connected
+                    ? 'Press the button on the hat after a shot to save the previous 60 seconds.'
+                    : 'Connect your hat in Settings to see the shots you saved.'}
+              </Text>
             </View>
-          ) : (
-            <View style={styles.row}>
-              {item.entries.map(renderTile)}
-              {item.entries.length === 1 ? <View style={styles.tileSpacer} /> : null}
-            </View>
-          )
-        }
-      />
-    </View>
+          )}
+        </View>
+      }
+      renderItem={({ item }) =>
+        item.kind === 'header' ? (
+          <View style={styles.section}>
+            <Text style={styles.clipTitle} accessibilityRole="header">{item.title}</Text>
+            <Text style={type.dim}>{item.sub}</Text>
+          </View>
+        ) : (
+          <View style={styles.row}>
+            {item.entries.map((entry) => renderClip(entry))}
+            {item.entries.length === 1 ? <View style={styles.tile} /> : null}
+          </View>
+        )
+      }
+    />
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1 },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: space.sm,
-    paddingHorizontal: space.md,
-    paddingTop: space.lg,
-    paddingBottom: space.sm,
-  },
-  allBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: colors.surfaceAlt,
-    borderColor: colors.border,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  allText: { color: colors.text, fontSize: 13, fontWeight: '600' },
-  list: { paddingHorizontal: space.md, paddingBottom: space.xl, gap: space.md },
+const useStyles = themedStyles((colors) => StyleSheet.create({
+  list: { paddingHorizontal: space.md, paddingTop: space.lg, paddingBottom: space.xl, gap: space.sm },
+  header: { gap: space.sm },
+  heading: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: space.sm, flexWrap: 'wrap' },
+  queue: { backgroundColor: colors.surfaceAlt, borderLeftWidth: 3, borderLeftColor: colors.accent, paddingHorizontal: space.sm, paddingVertical: space.sm, gap: space.xs },
+  pausedQueue: { borderLeftColor: colors.warn },
+  queueRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm, flexWrap: 'wrap' },
+  queueTitle: { color: colors.text, flexShrink: 1, fontSize: 14, fontWeight: '600' },
+  filters: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border, flexDirection: 'row', flexWrap: 'wrap', gap: space.md },
+  filter: { justifyContent: 'center', minHeight: 42, borderBottomWidth: 2, borderBottomColor: 'transparent' },
+  filterActive: { borderBottomColor: colors.accent },
+  filterText: { color: colors.textDim, fontSize: 13, fontWeight: '600' },
+  filterTextActive: { color: colors.text },
+  bulkAction: { marginLeft: 'auto', minHeight: 42, justifyContent: 'center' },
+  link: { minHeight: 36, justifyContent: 'center' },
+  linkText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   section: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginTop: space.sm },
-  sectionTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
-  row: { flexDirection: 'row', gap: space.sm + 4 },
-  tile: { flex: 1, gap: 6 },
-  tileSpacer: { flex: 1 },
-  // 16:9 to match the hat's 1280x720 recordings; older 640x480 thumbnails are cropped slightly.
-  thumb: { width: '100%', aspectRatio: 16 / 9, borderRadius: radius.md },
-  timeChip: {
-    position: 'absolute',
-    left: 6,
-    top: 6,
-    backgroundColor: 'rgba(0,0,0,0.62)',
-    borderRadius: 6,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  timeText: { color: '#fff', fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  readyDot: {
-    position: 'absolute',
-    right: 8,
-    top: 8,
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: colors.good,
-    borderWidth: 2,
-    borderColor: 'rgba(0,0,0,0.5)',
-  },
-  dlBadge: {
-    position: 'absolute',
-    right: 6,
-    top: 6,
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: 'rgba(0,0,0,0.62)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  dlGlyph: { color: '#fff', fontSize: 14, fontWeight: '700', marginTop: -1 },
-  thumbTrack: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: 4,
-    backgroundColor: 'rgba(0,0,0,0.5)',
-  },
-  thumbFill: { height: 4, backgroundColor: colors.accent },
-  state: { fontSize: 12.5 },
-  err: { color: colors.bad, fontSize: 12 },
+  row: { flexDirection: 'row', gap: space.sm },
+  clip: { borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, overflow: 'hidden' },
+  featured: { alignSelf: 'stretch' },
+  tile: { flex: 1 },
+  heroThumb: { width: '100%', aspectRatio: 2.28, borderRadius: 0 },
+  tileThumb: { width: '100%', aspectRatio: 16 / 9, borderRadius: 0 },
+  clipDetails: { paddingHorizontal: space.sm, paddingTop: space.sm },
+  heroDetails: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: space.xs, paddingBottom: space.sm },
+  clipInfo: { flexShrink: 1, gap: 2 },
+  clipTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
+  clipActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexShrink: 1 },
+  menu: { minWidth: 34, minHeight: 40, alignItems: 'center', justifyContent: 'center' },
+  menuText: { color: colors.textDim, fontSize: 20, fontWeight: '600' },
   empty: { paddingVertical: space.lg, gap: space.sm },
-});
+}));

@@ -16,6 +16,7 @@
  */
 
 import { Directory, File, Paths } from 'expo-file-system';
+import { getInfoAsync } from 'expo-file-system/legacy';
 
 import { indexClip, payloadOf, PacketType } from '../device/clip';
 import type { ClipIndex } from '../device/clip';
@@ -111,9 +112,10 @@ export function clearPrepared(clipId: string): void {
 }
 
 /** Bytes of unpacked frames and audio across all clips. */
-export function preparedCacheBytes(): number {
+export async function preparedCacheBytes(): Promise<number> {
   const dir = new Directory(Paths.cache, 'prepared');
-  return dir.exists ? dir.size ?? 0 : 0;
+  const info = await getInfoAsync(dir.uri);
+  return info.exists ? info.size : 0;
 }
 
 /** Drop every unpacked clip. Each one is rebuilt the next time it is opened. */

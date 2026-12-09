@@ -1,33 +1,54 @@
-export const colors = {
-  bg: '#0E1013',
-  surface: '#181B21',
-  surfaceAlt: '#20242C',
-  border: '#2C313B',
-  text: '#F2F4F8',
-  textDim: '#9AA3B2',
-  accent: '#4C8DFF',
-  good: '#3DD68C',
-  warn: '#F2B441',
-  bad: '#FF5C5C',
-  recording: '#FF3B30',
+export const palettes = {
+  dark: {
+    bg: '#121419',
+    surface: '#1B1E25',
+    surfaceAlt: '#202631',
+    border: '#343945',
+    text: '#F5F6F8',
+    textDim: '#AAB2C0',
+    accent: '#ADC7FF',
+    onAccent: '#112342',
+    good: '#80E4B4',
+    warn: '#FFD193',
+    bad: '#FF9CA3',
+    onBad: '#301216',
+  },
+  light: {
+    bg: '#F6F7FA',
+    surface: '#FFFFFF',
+    surfaceAlt: '#E8EEF8',
+    border: '#D7DCE5',
+    text: '#171E2B',
+    textDim: '#515C70',
+    accent: '#2858AD',
+    onAccent: '#FFFFFF',
+    good: '#1B6A4C',
+    warn: '#7C4B0B',
+    bad: '#A92838',
+    onBad: '#FFFFFF',
+  },
 };
+
+export type ThemeMode = keyof typeof palettes;
+export type Palette = (typeof palettes)[ThemeMode];
 
 export const space = { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 };
 
 export const radius = { sm: 6, md: 10, lg: 16 };
 
-export const type = {
-  title: { fontSize: 24, fontWeight: '700' as const, color: colors.text },
+export const typography = (colors: Palette) => ({
+  title: { fontSize: 36, fontWeight: '700' as const, letterSpacing: -1.6, color: colors.text },
   heading: { fontSize: 17, fontWeight: '600' as const, color: colors.text },
   body: { fontSize: 15, color: colors.text },
   dim: { fontSize: 13, color: colors.textDim },
   mono: { fontSize: 13, color: colors.textDim, fontFamily: 'Menlo' },
-};
+});
 
 export function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1_000) return `${n} B`;
+  if (n < 1_000_000) return `${(n / 1_000).toFixed(0)} KB`;
+  if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
+  return `${(n / 1_000_000_000).toFixed(1)} GB`;
 }
 
 export function formatDuration(ms: number): string {

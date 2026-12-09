@@ -2,20 +2,22 @@ import { useEffect, useRef, useState } from 'react';
 import { SafeAreaView, StatusBar, StyleSheet, Pressable, Text, View } from 'react-native';
 
 import { AppStoreProvider, useConnection, useStores } from './src/store/AppStore';
-import { ConnectScreen } from './src/screens/ConnectScreen';
 import { GalleryScreen } from './src/screens/GalleryScreen';
 import { PlayerScreen } from './src/screens/PlayerScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { WifiTestScreen } from './src/screens/WifiTestScreen';
-import { colors, space, type } from './src/ui/theme';
+import { space } from './src/ui/theme';
+import { ThemeProvider, themedStyles, useTheme } from './src/ui/ThemeProvider';
 
-type Tab = 'clips' | 'hat';
+type Tab = 'clips' | 'settings';
 
 export default function App() {
   return (
-    <AppStoreProvider>
-      <Shell />
-    </AppStoreProvider>
+    <ThemeProvider>
+      <AppStoreProvider>
+        <Shell />
+      </AppStoreProvider>
+    </ThemeProvider>
   );
 }
 
@@ -26,11 +28,14 @@ export default function App() {
  * store, so opening or closing a screen never starts or loses work.
  */
 function Shell() {
+  const styles = useStyles();
+  const { mode } = useTheme();
   const { library } = useStores();
   const conn = useConnection();
   const [tab, setTab] = useState<Tab>(() =>
-    Object.keys(library.state.get()).length ? 'clips' : 'hat'
+    Object.keys(library.state.get()).length ? 'clips' : 'settings'
   );
+  const [phoneOnly, setPhoneOnly] = useState(false);
   const [player, setPlayer] = useState<{ keys: string[]; key: string } | null>(null);
   const [wifiTest, setWifiTest] = useState(false);
 
@@ -45,27 +50,27 @@ function Shell() {
     }
   }, [conn.phase]);
 
-  const hatContent =
-    conn.phase === 'connected' && conn.status ? (
-      <SettingsScreen status={conn.status} onOpenWifiTest={() => setWifiTest(true)} />
-    ) : (
-      <ConnectScreen onOpenWifiTest={() => setWifiTest(true)} />
-    );
-
   return (
     <SafeAreaView style={styles.root}>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle={mode === 'dark' ? 'light-content' : 'dark-content'} />
       <View style={styles.shell}>
         <View style={styles.body}>
           <View style={[styles.page, tab !== 'clips' && styles.hidden]}>
             <GalleryScreen
+              phoneOnly={phoneOnly}
+              onFilterChange={setPhoneOnly}
               onOpenClip={(key, keys) => setPlayer({ key, keys })}
-              onOpenHat={() => setTab('hat')}
+              onOpenSettings={() => setTab('settings')}
             />
           </View>
-          <View style={[styles.page, tab !== 'hat' && styles.hidden]}>{hatContent}</View>
+          <View style={[styles.page, tab !== 'settings' && styles.hidden]}>
+            <SettingsScreen
+              onOpenWifiTest={() => setWifiTest(true)}
+              visible={tab === 'settings' && !player && !wifiTest}
+            />
+          </View>
         </View>
-        <TabBar tab={tab} onChange={setTab} connected={conn.phase === 'connected'} />
+        <TabBar tab={tab} onChange={setTab} />
 
         {player ? (
           <View style={styles.overlay}>
@@ -82,23 +87,12 @@ function Shell() {
   );
 }
 
-function TabBar({
-  tab,
-  onChange,
-  connected,
-}: {
-  tab: Tab;
-  onChange: (tab: Tab) => void;
-  connected: boolean;
-}) {
+function TabBar({ tab, onChange }: { tab: Tab; onChange: (tab: Tab) => void }) {
+  const styles = useStyles();
   return (
-    <View style={styles.tabs}>
+    <View style={styles.tabs} accessibilityRole="tablist">
       <TabButton label="Clips" active={tab === 'clips'} onPress={() => onChange('clips')} />
-      <TabButton
-        label={connected ? 'Hat' : 'Hat · connect'}
-        active={tab === 'hat'}
-        onPress={() => onChange('hat')}
-      />
+      <TabButton label="Settings" active={tab === 'settings'} onPress={() => onChange('settings')} />
     </View>
   );
 }
@@ -112,15 +106,15 @@ function TabButton({
   active: boolean;
   onPress: () => void;
 }) {
+  const styles = useStyles();
   return (
-    <Pressable onPress={onPress} style={styles.tab}>
-      <Text style={[type.body, styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
-      <View style={[styles.tabMark, active && styles.tabMarkActive]} />
+    <Pressable onPress={onPress} style={[styles.tab, active && styles.tabActive]} accessibilityRole="tab" accessibilityState={{ selected: active }}>
+      <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
     </Pressable>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((colors) => StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   shell: { flex: 1 },
   body: { flex: 1 },
@@ -131,12 +125,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
-    backgroundColor: colors.surface,
+    paddingHorizontal: space.md,
     paddingBottom: space.xs,
   },
-  tab: { flex: 1, alignItems: 'center', paddingTop: 10, gap: 6 },
-  tabLabel: { color: colors.textDim, fontWeight: '600' },
+  tab: {
+    flex: 1,
+    minHeight: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderTopWidth: 2,
+    borderTopColor: 'transparent',
+    marginTop: -StyleSheet.hairlineWidth,
+  },
+  tabActive: { borderTopColor: colors.accent },
+  tabLabel: { color: colors.textDim, fontSize: 14, fontWeight: '600' },
   tabLabelActive: { color: colors.text },
-  tabMark: { width: 18, height: 3, borderRadius: 2, backgroundColor: 'transparent' },
-  tabMarkActive: { backgroundColor: colors.accent },
-});
+}));

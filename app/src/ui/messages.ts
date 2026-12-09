@@ -47,10 +47,9 @@ export function describeDownloadError(e: unknown, fraction: number): string {
   }
   if (e instanceof DeviceUnreachableError) {
     const pct = Math.round(fraction * 100);
-    return (
-      `Stopped at ${pct}%. Move closer to the hat, make sure it is powered on, ` +
-      'and tap to resume.'
-    );
+    return pct > 0
+      ? `The transfer stopped. ${pct}% is saved on this phone.`
+      : 'The transfer stopped before any progress was saved.';
   }
   return describeError(e);
 }
